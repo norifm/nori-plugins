@@ -18,7 +18,7 @@ use nori_plugin_sdk::provider::{
     AccountState, Change, Field, FieldSpec, Identity, IdentityKind, LibrarySection, Page, Profile, ProfileRules, ProviderInfo, Request, SignInResult, SignInWay, StarKind, StreamSource, StreamUse,
 };
 use nori_plugin_sdk::types::{Album, AlbumPage, Artist, ArtistAbout, ArtistPage, ArtistRef, Error, ErrorKind, Explicit, Found, Playlist, PlaylistPage, ReleaseKind, Shelf, Song};
-use nori_plugin_sdk::{Category, Manifest, Provider, Row, SongLink};
+use nori_plugin_sdk::{Account, Category, GuestStreams, Manifest, Provider, Row, SignInCopy, SongLink};
 
 use account::Kept;
 use host::{block, Host, Nori, Wire};
@@ -678,6 +678,12 @@ impl<H: Host + Sync> Provider for YouTube<H> {
     }
 }
 
+impl<H: Host + Sync> Account for YouTube<H> {
+    fn id(&mut self) -> Option<String> {
+        self.account_id()
+    }
+}
+
 const HOME_COUNTRY: &str = "home_country";
 
 // Choice indices are stored in backups. Append countries to keep earlier selections stable.
@@ -711,10 +717,14 @@ const MANIFEST: Manifest = Manifest {
     // Request row art at nori's 320 px. Keep the high-resolution player artwork.
     cover_sizes: &[226, 320, 544, 1200],
     song_link: Some(SongLink { ids: ID_PREFIX, url: "https://music.youtube.com/watch?v={id}" }),
+    // A browser session that YouTube keeps replacing.
+    sign_in_copy: SignInCopy::EachDevice,
+    // An address names the device that asked, but YouTube served it to other networks for its six hours.
+    guest_streams: GuestStreams::HostAddress,
     ..Manifest::new("fm.nori.youtube-music")
 };
 
-nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider);
+nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider, account);
 
 #[cfg(test)]
 mod tests;
