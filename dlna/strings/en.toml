@@ -1,0 +1,3 @@
+name = "DLNA"
+about = "Plays on UPnP/DLNA receivers and speakers on your network."
+failed = "Couldn't play on {0}."

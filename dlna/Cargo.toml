@@ -1,0 +1,12 @@
+[package]
+name = "dlna"
+version = "0.1.4"
+edition.workspace = true
+license.workspace = true
+authors = ["Askamov"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nori-plugin-sdk.workspace = true
