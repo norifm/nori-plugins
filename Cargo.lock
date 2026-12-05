@@ -204,7 +204,7 @@ dependencies = [
 [[package]]
 name = "nori-plugin-sdk"
 version = "1.3.1-beta.1"
-source = "git+https://github.com/norifm/nori#31a2da94a5cb49854b90cc12341bc9b8dda257b6"
+source = "git+https://github.com/norifm/nori#cfc38f4844a15612b67499f0318f7d5036ce8aa8"
 dependencies = [
  "wit-bindgen",
  "wit-parser",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-music"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "innertube-music",
  "nori-plugin-sdk",
