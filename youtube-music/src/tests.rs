@@ -700,3 +700,15 @@ fn a_song_is_shared_as_its_video() {
     let rest = s.id.strip_prefix(link.ids).unwrap();
     assert_eq!(link.url.replace("{id}", rest), "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
 }
+
+/// YouTube draws a mix's art anew for each answer: a playlist's page shows the art its card showed.
+#[test]
+fn a_playlist_page_keeps_its_cards_art() {
+    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), answer(200, "playlist", &[]), answer(200, "playlist", &[])]);
+    let Page::Playlists(cards) = yt.read(Request::Playlists).unwrap() else { panic!() };
+    let card = cards.iter().find(|p| p.cover.is_some()).unwrap();
+    let Page::Playlist(unseen) = yt.read(Request::Playlist("yt-VLunseen".into())).unwrap() else { panic!() };
+    assert_ne!(unseen.playlist.cover, card.cover, "the page's own art differs");
+    let Page::Playlist(page) = yt.read(Request::Playlist(card.id.clone())).unwrap() else { panic!() };
+    assert_eq!(page.playlist.cover, card.cover);
+}

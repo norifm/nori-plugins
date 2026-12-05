@@ -277,6 +277,16 @@ struct Open {
     /// The half of an artist's page not yet handed to nori, which reads the page and its about part
     /// one after the other.
     artist: Option<ArtistHalf>,
+    /// The art each playlist's card last showed, by its id: YouTube draws a mix's art anew for every
+    /// answer, so its page shows the card's.
+    card_art: HashMap<String, String>,
+}
+
+impl Open {
+    /// Keeps the art `cards` show.
+    fn keep_art(&mut self, cards: &[yt::Playlist]) {
+        self.card_art.extend(cards.iter().filter_map(|p| Some((p.id.clone(), p.thumbnail.clone()?))));
+    }
 }
 
 /// One browse of artist `id` answers both [`Request::Artist`] and [`Request::ArtistAbout`]: the half not
@@ -371,18 +381,38 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 let found = self.after(block(api.radio(t, video)))?.into_iter().find(|s| s.video_id == video);
                 Page::OneSong(found.and_then(song))
             }
-            Request::Search((query, songs, albums, artists)) => Page::Found(found(self.after(block(api.search(t, &query)))?, songs, albums, artists)),
+            Request::Search((query, songs, albums, artists)) => {
+                let r = self.after(block(api.search(t, &query)))?;
+                self.open.keep_art(&r.playlists);
+                Page::Found(found(r, songs, albums, artists))
+            }
             Request::Album(id) => Page::Album(album_page(self.after(block(api.album(t, raw(&id)?)))?)),
             Request::Artist(id) => self.artist(&id, false)?,
             Request::ArtistAbout(id) => self.artist(&id, true)?,
             // A long playlist comes a page per request, one after another: what came shows meanwhile.
             Request::Playlist(id) => {
-                let part = |p: &yt::PlaylistPage| self.host.show_playlist(&playlist_page(p.clone()));
-                Page::Playlist(playlist_page(self.after(block(api.playlist_in_parts(t, raw(&id)?, part)))?))
+                let art = self.open.card_art.get(raw(&id)?).cloned();
+                let shown = |mut p: yt::PlaylistPage| {
+                    p.playlist.thumbnail = art.clone().or(p.playlist.thumbnail);
+                    playlist_page(p)
+                };
+                let part = |p: &yt::PlaylistPage| self.host.show_playlist(&shown(p.clone()));
+                Page::Playlist(shown(self.after(block(api.playlist_in_parts(t, raw(&id)?, part)))?))
             }
-            Request::HomeFeed => Page::Feed(self.after(block(api.home(t)))?.into_iter().filter_map(shelf).collect()),
+            Request::HomeFeed => {
+                let shelves = self.after(block(api.home(t)))?;
+                for s in &shelves {
+                    let cards = s.items.iter().filter_map(|i| if let yt::Item::Playlist(p) = i { Some(p.clone()) } else { None }).collect::<Vec<_>>();
+                    self.open.keep_art(&cards);
+                }
+                Page::Feed(shelves.into_iter().filter_map(shelf).collect())
+            }
             // "Episodes for Later" holds podcasts, which nori doesn't play.
-            Request::Playlists if signed_in => Page::Playlists(self.after(block(api.library_playlists(t)))?.into_iter().filter(|p| p.id != EPISODES).map(|p| playlist(p, &[])).collect()),
+            Request::Playlists if signed_in => {
+                let lists = self.after(block(api.library_playlists(t)))?;
+                self.open.keep_art(&lists);
+                Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(|p| playlist(p, &[])).collect())
+            }
             Request::Albums((_, _, 0)) if signed_in => Page::Albums(self.after(block(api.library_albums(t)))?.into_iter().map(album).collect()),
             Request::Artists if signed_in => Page::Artists(self.after(block(api.library_artists(t)))?.into_iter().map(artist).collect()),
             Request::Songs((count, 0)) if signed_in => Page::Songs(songs(self.after(block(api.library_songs(t)))?).into_iter().take(count as usize).collect()),
