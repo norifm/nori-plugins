@@ -17,7 +17,7 @@ use nori_plugin_sdk::provider::{
     AccountState, Change, Field, FieldSpec, Identity, IdentityKind, LibrarySection, Page, Profile, ProfileRules, ProviderInfo, Request, SignInResult, SignInWay, StarKind, StreamSource, StreamUse,
 };
 use nori_plugin_sdk::types::{Album, AlbumPage, Artist, ArtistAbout, ArtistPage, ArtistRef, Error, ErrorKind, Explicit, Found, Playlist, PlaylistPage, ReleaseKind, Shelf, Song};
-use nori_plugin_sdk::{Category, Manifest, Provider};
+use nori_plugin_sdk::{Category, Manifest, Provider, SongLink};
 
 use account::Kept;
 use host::{block, Host, Nori, Wire};
@@ -525,6 +525,7 @@ const MANIFEST: Manifest = Manifest {
     // The sizes YouTube Music's own pages ask for, which its image server keeps ready; others it
     // makes when asked, a few hundred milliseconds later.
     cover_sizes: &[226, 544, 1200],
+    song_link: Some(SongLink { ids: ID_PREFIX, url: "https://music.youtube.com/watch?v={id}" }),
     ..Manifest::new("fm.nori.youtube-music")
 };
 

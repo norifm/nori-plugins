@@ -691,3 +691,12 @@ fn signing_out_forgets_the_channel() {
     assert!(yt.identities().unwrap().is_empty());
     assert_eq!(yt.account_picture(), None);
 }
+
+/// A song is shared as its video on YouTube Music.
+#[test]
+fn a_song_is_shared_as_its_video() {
+    let link = MANIFEST.song_link.unwrap();
+    let s = song(yt::Song { video_id: "dQw4w9WgXcQ".into(), title: "T".into(), ..Default::default() }).unwrap();
+    let rest = s.id.strip_prefix(link.ids).unwrap();
+    assert_eq!(link.url.replace("{id}", rest), "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+}
