@@ -1,0 +1,3 @@
+name = "DLNA"
+about = "Odtwarza na amplitunerach i głośnikach UPnP/DLNA w Twojej sieci."
+failed = "Nie udało się odtworzyć na {0}."
