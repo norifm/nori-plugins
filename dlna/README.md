@@ -14,6 +14,7 @@ music plays there.
 - The cast ends when the device is switched to another input or turned off.
 - The device must be on the same network as nori. On macOS, nori needs **Local Network** access in
   System Settings › Privacy & Security.
-- The audio goes out as lossless WAV. The renderer must support the stream. Tested on macOS with a Yamaha R-N602; other devices are untested.
+- The audio goes out as lossless WAV, so the device must play WAV. Tested with a Yamaha R-N602 from
+  macOS; other devices are untested.
 
 Made by Askamov. The code and its issues are at https://github.com/Askamov/nori-dlna.

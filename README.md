@@ -9,6 +9,7 @@ docs.
 
 | Plugin | What it adds | Extension points |
 |---|---|---|
+| `dlna` | Plays on UPnP/DLNA receivers, speakers and TVs on your network | `hooks`, `lifecycle` |
 | `mix-tuning` | AutoMix's longest mix, tempo change and parts, past what its style sets | `lifecycle` (overrides) |
 | `moving-covers` | An album's moving cover from Apple Music, in the player | `slots` |
 | `sony` | Battery, noise control and settings for Sony headphones | `device-control`, `hooks`, `lifecycle` |
