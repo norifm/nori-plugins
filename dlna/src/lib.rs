@@ -105,8 +105,26 @@ fn original() -> bool {
     matches!(rows::get(ORIGINAL), Some(Value::Switch(true)))
 }
 
+/// What a renderer is told of `song` at `url`: its DIDL item, and the song's length in ms.
+fn item(song: &Song, url: &str) -> (String, u64) {
+    let cover = media::cover_url(&song.id, COVER_PX).ok();
+    let about = About { title: &song.title, artist: &song.artist, album: &song.album, cover: cover.as_deref(), length_ms: song.duration as u64 * 1000 };
+    (upnp::didl(url, &mime_of(&song.id), &about), about.length_ms)
+}
+
+/// The song the renderer was told to play after the one it plays.
+struct Next {
+    /// Its index in nori's queue, and its id there.
+    index: u32,
+    id: String,
+    url: String,
+    length_ms: u64,
+}
+
 /// The song the renderer plays, casting files.
 struct Track {
+    /// Its index in nori's queue.
+    index: u32,
     /// 0 when unknown.
     length_ms: u64,
     /// Whether the renderer was told to play.
@@ -118,6 +136,7 @@ struct Track {
     began: bool,
     /// Its end was told to nori, which has not moved on yet.
     ended: bool,
+    next: Option<Next>,
 }
 
 impl Track {
@@ -130,10 +149,15 @@ impl Track {
         (self.heard_ms, self.heard_at) = (ms, Instant::now());
     }
 
-    /// Sets the end timer to the song's end, or stops it while there is none to wait for.
+    /// Sets the end timer to the song's end, or stops it while there is none to wait for. With a next
+    /// song told, it first wakes just before the end: nori's next song may have changed (repeat one,
+    /// shuffle).
     fn time_end(&self) {
         match self.length_ms.checked_sub(self.at()).filter(|_| self.playing && !self.ended && self.length_ms > 0) {
-            Some(left) => timers::start(END, (left + PAST_END_MS).min(u32::MAX as u64) as u32, false, timers::When::Always),
+            Some(left) => {
+                let ms = if self.next.is_some() && left > NEAR_END_MS { left - NEAR_END_MS } else { left + PAST_END_MS };
+                timers::start(END, ms.min(u32::MAX as u64) as u32, false, timers::When::Always)
+            }
             None => timers::stop(END),
         }
     }
@@ -154,6 +178,10 @@ struct Casting {
     /// Looks in a row that found the renderer stopped while nori played.
     lost: u8,
     volume: Option<u8>,
+    /// The renderer takes the next song ahead (SetNextAVTransportURI); off once it refuses.
+    gapless: bool,
+    /// The renderer went on to queue song `index` by itself; nori was told and hasn't followed yet.
+    moved: Option<u32>,
 }
 
 impl Casting {
@@ -176,11 +204,10 @@ impl Casting {
         self.play()
     }
 
-    /// Has the renderer fetch `song` from `url`, from `from_ms`, and play it if `play`.
-    fn load(&mut self, song: &Song, url: &str, play: bool, from_ms: u64) -> Result<(), String> {
-        let cover = media::cover_url(&song.id, COVER_PX).ok();
-        let about = About { title: &song.title, artist: &song.artist, album: &song.album, cover: cover.as_deref(), length_ms: song.duration as u64 * 1000 };
-        let item = upnp::didl(url, &mime_of(&song.id), &about);
+    /// Has the renderer fetch queue song `index`, `song`, from `url`, from `from_ms`, and play it if
+    /// `play`.
+    fn load(&mut self, index: u32, song: &Song, url: &str, play: bool, from_ms: u64) -> Result<(), String> {
+        let (item, length_ms) = item(song, url);
         self.transport("SetAVTransportURI", &[("CurrentURI", url), ("CurrentURIMetaData", &item)])?;
         if play {
             self.play()?;
@@ -191,9 +218,9 @@ impl Casting {
                 }
             }
         }
-        let track = Track { length_ms: about.length_ms, playing: play, heard_ms: from_ms, heard_at: Instant::now(), began: false, ended: false };
+        let track = Track { index, length_ms, playing: play, heard_ms: from_ms, heard_at: Instant::now(), began: false, ended: false, next: None };
         self.feed = Feed::Files(Some(track));
-        self.lost = 0;
+        (self.lost, self.moved) = (0, None);
         if play {
             timers::start(END, LOAD_CHECK_MS, false, timers::When::Always);
         }
@@ -206,9 +233,57 @@ impl Casting {
         upnp::text(&answer, "CurrentTransportState").map(str::to_string).ok_or_else(|| "GetTransportInfo: no state".to_string())
     }
 
-    /// Where the renderer is in the song it plays.
-    fn position(&self) -> Option<u64> {
-        upnp::ms(upnp::text(&self.transport("GetPositionInfo", &[]).ok()?, "RelTime")?)
+    /// Where the renderer is in the song it plays, and that song's URL, where it says them.
+    fn position(&self) -> (Option<u64>, Option<String>) {
+        let Ok(answer) = self.transport("GetPositionInfo", &[]) else { return (None, None) };
+        let uri = upnp::text(&answer, "TrackURI").filter(|u| !u.is_empty()).map(upnp::unescape);
+        (upnp::text(&answer, "RelTime").and_then(upnp::ms), uri)
+    }
+
+    /// Tells the renderer the song nori plays after this one, so it goes on without a gap. Shuffled,
+    /// the order is nori's own, and repeating one song, the renderer couldn't be heard moving on: then
+    /// it is told of none, and waits for nori.
+    fn queue_next(&mut self) {
+        let Feed::Files(Some(track)) = &self.feed else { return };
+        let now = session::now();
+        if !self.gapless || !track.playing {
+            return;
+        }
+        let index = match track.index + 1 {
+            _ if now.shuffle || now.repeat == session::Repeat::One => None,
+            next if next < session::queue_length() => Some(next),
+            _ if now.repeat == session::Repeat::All => Some(0),
+            _ => None,
+        };
+        let Some(index) = index else {
+            if track.next.is_some() {
+                if let Err(e) = self.transport("SetNextAVTransportURI", &[("NextURI", ""), ("NextURIMetaData", "")]) {
+                    warn(&format!("{}: {e}", self.to.name));
+                }
+                if let Feed::Files(Some(track)) = &mut self.feed {
+                    track.next = None;
+                }
+            }
+            return;
+        };
+        let Some(song) = session::queue(index, 1).into_iter().next() else { return };
+        if track.next.as_ref().is_some_and(|n| n.index == index && n.id == song.id) {
+            return;
+        }
+        let Ok(url) = media::stream_url(&song.id) else { return };
+        let (item, length_ms) = item(&song, &url);
+        match self.transport("SetNextAVTransportURI", &[("NextURI", &url), ("NextURIMetaData", &item)]) {
+            Ok(_) => {
+                if let Feed::Files(Some(track)) = &mut self.feed {
+                    track.next = Some(Next { index, id: song.id, url, length_ms });
+                }
+            }
+            Err(e) => {
+                warn(&format!("{}: {e}", self.to.name));
+                // A renderer that answered doesn't take it; one that didn't may next time.
+                self.gapless = !e.contains("UPnP error");
+            }
+        }
     }
 
     fn get_volume(&self) -> Option<i32> {
@@ -276,9 +351,9 @@ impl Dlna {
     fn start(&mut self, to: Renderer) {
         self.stop(true);
         let now = session::now();
-        if let Some(song) = now.song.as_ref().filter(|_| original()) {
+        if let (Some(song), Some(index)) = (now.song.as_ref().filter(|_| original()), now.index) {
             match media::stream_url(&song.id) {
-                Ok(url) => return self.start_files(to, song, &url, now.playing, now.position_ms),
+                Ok(url) => return self.start_files(to, index, song, &url, now.playing, now.position_ms),
                 Err(e) => log::write(log::Level::Info, &format!("{}: no file to send ({:?} {}), nori's sound instead", song.id, e.kind, e.detail)),
             }
         }
@@ -288,7 +363,7 @@ impl Dlna {
     fn start_sound(&mut self, to: Renderer) {
         let name = to.name.clone();
         let started = audio_out::serve(Encoding::Wav).map_err(|e| format!("serve: {:?} {}", e.kind, e.detail)).and_then(|url| {
-            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None };
+            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None, gapless: false, moved: None };
             casting.open(&url).map(|_| casting)
         });
         match started {
@@ -306,10 +381,10 @@ impl Dlna {
         }
     }
 
-    fn start_files(&mut self, to: Renderer, song: &Song, url: &str, playing: bool, position_ms: u64) {
+    fn start_files(&mut self, to: Renderer, index: u32, song: &Song, url: &str, playing: bool, position_ms: u64) {
         let name = to.name.clone();
-        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None };
-        match casting.load(song, url, playing, position_ms) {
+        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None, gapless: true, moved: None };
+        match casting.load(index, song, url, playing, position_ms) {
             Ok(()) => {
                 cast::start(Kind::Target, &name);
                 timers::start(WATCH, FILES_WATCH_MS, true, timers::When::Always);
@@ -349,7 +424,7 @@ impl Dlna {
         let Some(song) = session::queue(index, 1).into_iter().next() else { return };
         let playing = session::now().playing;
         let loaded = match media::stream_url(&song.id) {
-            Ok(url) => casting.load(&song, &url, playing, from_ms),
+            Ok(url) => casting.load(index, &song, &url, playing, from_ms),
             Err(e) => {
                 log::write(log::Level::Info, &format!("{}: no file to send ({:?} {}), nori's sound instead", song.id, e.kind, e.detail));
                 let to = casting.to.clone();
@@ -363,16 +438,21 @@ impl Dlna {
         }
     }
 
-    /// nori moved to queue song `index`.
+    /// nori moved to queue song `index`: where the renderer went by itself, or it is sent there.
     fn jumped(&mut self, index: u32) {
+        if let Some(casting) = self.casting.as_mut().filter(|c| c.moved == Some(index)) {
+            casting.moved = None;
+            return casting.report();
+        }
         let now = session::now();
         self.load(index, if now.index == Some(index) { now.position_ms } else { 0 });
     }
 
-    /// nori moved to `ms` in its song. After an end nori told of, it is the same song again (repeat one).
+    /// nori moved to `ms` in its song. After an end nori was told of, or the renderer going on by
+    /// itself, it is the song nori stayed on (repeat one).
     fn sought(&mut self, ms: u64) {
-        let Some(Casting { feed: Feed::Files(Some(track)), .. }) = &self.casting else { return };
-        if track.ended {
+        let Some(Casting { feed: Feed::Files(Some(track)), moved, .. }) = &self.casting else { return };
+        if track.ended || moved.is_some() {
             if let Some(index) = session::now().index {
                 self.load(index, ms);
             }
@@ -420,7 +500,9 @@ impl Dlna {
             let at = track.at();
             track.heard(at);
             track.playing = now.playing;
+            track.began |= matches!(state.as_deref(), Ok("PLAYING" | "PAUSED_PLAYBACK"));
             track.time_end();
+            casting.queue_next();
         }
     }
 
@@ -434,7 +516,7 @@ impl Dlna {
         }
         let state = casting.state();
         let playing = state.as_deref() == Ok("PLAYING");
-        let position = if playing && matches!(casting.feed, Feed::Files(Some(_))) { casting.position() } else { None };
+        let (position, uri) = if playing && matches!(casting.feed, Feed::Files(Some(_))) { casting.position() } else { (None, None) };
         let Feed::Files(Some(track)) = &mut casting.feed else {
             return match state.as_deref() {
                 Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => casting.lost = 0,
@@ -444,12 +526,23 @@ impl Dlna {
         match state.as_deref() {
             Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => {
                 casting.lost = 0;
+                // The renderer went on to the next song by itself: it says so, or it plays the start of a
+                // song after this one should have ended. nori follows it.
+                let over = track.length_ms > 0 && track.at() >= track.length_ms && position.is_some_and(|ms| ms + NEAR_END_MS < track.length_ms);
+                if let Some(next) = track.next.take_if(|n| uri.as_ref() == Some(&n.url) || over) {
+                    *track = Track { index: next.index, length_ms: next.length_ms, playing: true, heard_ms: 0, heard_at: Instant::now(), began: true, ended: false, next: None };
+                    casting.moved = Some(next.index);
+                    session::next();
+                }
                 track.began |= playing;
                 if let Some(ms) = position {
                     track.heard(ms);
                 }
                 track.time_end();
-                casting.report();
+                if casting.moved.is_none() {
+                    casting.report();
+                }
+                casting.queue_next();
             }
             // nori moved on from the song that ended, or would have: at the queue's end it didn't.
             _ if track.ended => {
@@ -514,6 +607,11 @@ impl Hooks for Dlna {
             // Searches only when a picker could list what it finds.
             Event::OutputPicker(true) => self.search(),
             Event::PlaybackPaused | Event::PlaybackStarted => self.follow(),
+            Event::QueueChanged => {
+                if let Some(casting) = &mut self.casting {
+                    casting.queue_next();
+                }
+            }
             Event::Timer(WATCH | END) => self.watch(),
             Event::MediaButton(button) => match button.split_once(':') {
                 Some(("jump", index)) => index.parse().into_iter().for_each(|i| self.jumped(i)),
@@ -534,7 +632,7 @@ const MANIFEST: Manifest = Manifest {
     net: &["lan"],
     rows: &[Row::switch(ORIGINAL, false).hint("original_hint")],
     permissions: &[Permission::PlaybackRead, Permission::PlaybackControl, Permission::Subsonic],
-    hooks: &[Hook::OutputPicker, Hook::MediaButton, Hook::PlaybackStarted, Hook::PlaybackPaused],
+    hooks: &[Hook::OutputPicker, Hook::MediaButton, Hook::PlaybackStarted, Hook::PlaybackPaused, Hook::QueueChanged],
     category: Category::Device,
     ..Manifest::new("community.dlna")
 };

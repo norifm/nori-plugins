@@ -12,9 +12,9 @@ music plays there.
   or two, without what the device still held.
 - With **Send the original file** on, the device fetches each song from your server itself, as the
   server keeps it, and nori only tells it what to play. The phone does almost no work, and a skip, a
-  seek or a pause is heard at once. The equalizer and AutoMix don't apply, there is a short gap between
-  songs, and the device must reach your server. A profile without such files (YouTube Music, local
-  files) sends nori's audio.
+  seek or a pause is heard at once. Songs follow each other without a gap where the device can, except
+  shuffled or repeating one song. The equalizer and AutoMix don't apply, and the device must reach your
+  server. A profile without such files (YouTube Music, local files) sends nori's audio.
 - The volume keys set the device's own volume.
 - The cast ends when the device is switched to another input or turned off.
 - The device must be on the same network as nori. On macOS, nori needs **Local Network** access in
