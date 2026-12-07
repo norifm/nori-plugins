@@ -4,6 +4,13 @@
       "id": "community.dlna",
       "versions": [
         {
+          "version": "0.3.0",
+          "api": 7,
+          "released": "2026-12-07",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/dlna-0.3.0/dlna-0.3.0.noriplugin",
+          "sha256": "28e4f7c9ef564d37d10256596f045006030e8ee861a6ca122ee30397d597d756"
+        },
+        {
           "version": "0.2.0",
           "api": 7,
           "released": "2026-12-07",
@@ -20,7 +27,7 @@
       ],
       "name": "DLNA",
       "about": "Plays on UPnP/DLNA receivers and speakers on your network.",
-      "source": "https://github.com/norifm/nori-plugins/tree/dlna-0.2.0/dlna",
+      "source": "https://github.com/norifm/nori-plugins/tree/dlna-0.3.0/dlna",
       "points": [
         "lifecycle",
         "hooks"
