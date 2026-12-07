@@ -98,12 +98,46 @@ pub fn envelope(service: &str, action: &str, args: &[(&str, &str)]) -> String {
     )
 }
 
+/// What a renderer shows of a song, and how long it is.
+#[derive(Default)]
+pub struct About<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub cover: Option<&'a str>,
+    /// 0 when unknown.
+    pub length_ms: u64,
+}
+
 /// What tells a renderer that `url` is music of type `mime`: some refuse a URL that comes without it.
-pub fn didl(url: &str, mime: &str) -> String {
+pub fn didl(url: &str, mime: &str, about: &About) -> String {
+    let tag = |name: &str, value: &str| if value.is_empty() { String::new() } else { format!("<{name}>{}</{name}>", escape(value)) };
+    let duration = if about.length_ms > 0 { format!(" duration=\"{}.000\"", clock(about.length_ms)) } else { String::new() };
     format!(
-        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>nori</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo=\"http-get:*:{mime}:*\">{}</res></item></DIDL-Lite>",
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\">{}{}{}{}{}<upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo=\"http-get:*:{mime}:*\"{duration}>{}</res></item></DIDL-Lite>",
+        tag("dc:title", about.title),
+        tag("dc:creator", about.artist),
+        tag("upnp:artist", about.artist),
+        tag("upnp:album", about.album),
+        tag("upnp:albumArtURI", about.cover.unwrap_or_default()),
         escape(url)
     )
+}
+
+/// `ms` as UPnP writes a time: `H:MM:SS`.
+pub fn clock(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// A UPnP time (`H:MM:SS`, perhaps with a fraction), in ms; none for `NOT_IMPLEMENTED` and the like.
+pub fn ms(clock: &str) -> Option<u64> {
+    let mut parts = clock.trim().splitn(3, ':');
+    let (h, m, s) = (parts.next()?, parts.next()?, parts.next()?);
+    let (s, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let whole = h.parse::<u64>().ok()? * 3_600_000 + m.parse::<u64>().ok()? * 60_000 + s.parse::<u64>().ok()? * 1000;
+    let fraction = if fraction.is_empty() { 0 } else { format!("{fraction:0<3}")[..3].parse::<u64>().ok()? };
+    Some(whole + fraction)
 }
 
 #[cfg(test)]
@@ -163,7 +197,7 @@ mod tests {
     #[test]
     fn a_call_escapes_its_arguments() {
         let url = "http://192.168.1.2:4000/a/wav?x=1&y=2";
-        let body = envelope("AVTransport", "SetAVTransportURI", &[("InstanceID", "0"), ("CurrentURI", url), ("CurrentURIMetaData", &didl(url, "audio/wav"))]);
+        let body = envelope("AVTransport", "SetAVTransportURI", &[("InstanceID", "0"), ("CurrentURI", url), ("CurrentURIMetaData", &didl(url, "audio/wav", &About::default()))]);
         assert!(body.contains("<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID><CurrentURI>http://192.168.1.2:4000/a/wav?x=1&amp;y=2</CurrentURI>"));
         // The metadata is XML inside XML: escaped once more, the URL's own `&` twice.
         assert!(body.contains("<CurrentURIMetaData>&lt;DIDL-Lite "));
@@ -176,5 +210,25 @@ mod tests {
         let answer = "<s:Body><u:GetTransportInfoResponse><CurrentTransportState> PLAYING </CurrentTransportState></u:GetTransportInfoResponse></s:Body>";
         assert_eq!(text(answer, "CurrentTransportState"), Some("PLAYING"));
         assert_eq!(text(answer, "CurrentVolume"), None);
+    }
+
+    #[test]
+    fn a_song_is_described_by_its_tags_and_length() {
+        let about = About { title: "Hey & Ho", artist: "A", album: "", cover: Some("http://h/c?id=1&s=600"), length_ms: 3_725_000 };
+        let item = didl("http://h/s", "audio/flac", &about);
+        assert!(item.contains("<dc:title>Hey &amp; Ho</dc:title><dc:creator>A</dc:creator><upnp:artist>A</upnp:artist><upnp:albumArtURI>http://h/c?id=1&amp;s=600</upnp:albumArtURI>"));
+        assert!(!item.contains("upnp:album>"));
+        assert!(item.contains("<res protocolInfo=\"http-get:*:audio/flac:*\" duration=\"1:02:05.000\">http://h/s</res>"));
+        assert!(!didl("http://h/s", "audio/wav", &About::default()).contains("duration"));
+    }
+
+    #[test]
+    fn times_read_and_write_as_upnp_writes_them() {
+        assert_eq!(clock(3_725_999), "1:02:05");
+        assert_eq!(ms("1:02:05"), Some(3_725_000));
+        assert_eq!(ms("0:00:07.5"), Some(7_500));
+        assert_eq!(ms("00:03:21.123456"), Some(201_123));
+        assert_eq!(ms("NOT_IMPLEMENTED"), None);
+        assert_eq!(ms(""), None);
     }
 }

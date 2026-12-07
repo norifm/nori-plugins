@@ -2,8 +2,12 @@
 // Copyright (C) 2026 Askamov. Licensed under AGPL-3.0-or-later; see LICENSE.
 
 //! Finds UPnP/DLNA renderers (network receivers, speakers, TVs) over SSDP and offers them in nori's
-//! devices list. Picking one casts to it as a sink: nori serves its final audio at a LAN URL, and the
-//! renderer is told to play that URL. nori moves the audio; this plugin only controls the renderer.
+//! devices list. Picking one casts to it in one of two ways:
+//!
+//! - nori's sound (a sink): nori serves its final audio at a LAN URL, and the renderer is told to play
+//!   that URL. nori moves the audio; this plugin only controls the renderer.
+//! - the original files (a target), with the `original` row on: the renderer fetches each song from the
+//!   server itself, and nori's queue follows it. A profile whose songs have no URL casts nori's sound.
 
 mod upnp;
 
@@ -14,10 +18,10 @@ use nori_plugin_sdk::cast::{self, Kind, Target};
 use nori_plugin_sdk::hooks::Event;
 use nori_plugin_sdk::http::{self, Method, Request};
 use nori_plugin_sdk::sockets::Udp;
-use nori_plugin_sdk::types::Header;
-use nori_plugin_sdk::{log, notices, session, timers, Category, Hook, Hooks, Lifecycle, Manifest, Permission};
+use nori_plugin_sdk::types::{Header, Song, Value};
+use nori_plugin_sdk::{log, media, notices, rows, session, subsonic, timers, Category, Hook, Hooks, Lifecycle, Manifest, Permission, Row};
 
-use upnp::Renderer;
+use upnp::{About, Renderer};
 
 /// How long renderers have to answer a search; they are asked to within a second.
 const SEARCH: Duration = Duration::from_millis(1500);
@@ -26,6 +30,16 @@ const ANSWER_MS: u32 = 3000;
 /// The timer that looks whether the renderer still plays the cast.
 const WATCH: u32 = 1;
 const WATCH_MS: u32 = 5000;
+/// Casting files, the renderer is looked at less often: the song's end has its own timer.
+const FILES_WATCH_MS: u32 = 15_000;
+/// The timer at the end of the song the renderer plays.
+const END: u32 = 2;
+/// What the end timer waits past the song's end, and how soon after a song starts it looks whether it
+/// plays, ms.
+const PAST_END_MS: u64 = 500;
+const LOAD_CHECK_MS: u32 = 3000;
+/// How close to its end a song that stopped counts as ended, ms.
+const NEAR_END_MS: u64 = 3000;
 /// Looks in a row that find the renderer stopped before the cast ends.
 const LOST_AFTER: u8 = 2;
 /// What a volume key changes, of 100.
@@ -35,6 +49,10 @@ const LATENCY_MS: u32 = 2000;
 /// What the audio is served as: WAV, which every renderer takes. nori's FLAC is no smaller (its frames
 /// are verbatim), and some decoders refuse it (Yamaha's network module).
 const MIME: &str = "audio/wav";
+/// The row that casts the songs' own files.
+const ORIGINAL: &str = "original";
+/// The cover's size the renderer is given, px.
+const COVER_PX: u32 = 600;
 
 fn warn(line: &str) {
     log::write(log::Level::Warn, line);
@@ -69,13 +87,73 @@ fn described(location: &str) -> Option<Renderer> {
     upnp::renderer(&String::from_utf8_lossy(&answer.body), location)
 }
 
+/// The string value of `key` in a JSON answer, as the first one written.
+fn json_text(json: &str, key: &str) -> Option<String> {
+    let from = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let value = &json[from..from + json[from..].find('"')?];
+    Some(value.replace("\\/", "/"))
+}
+
+/// What song `id`'s file is (`audio/flac`), as the server says; any when it doesn't.
+fn mime_of(id: &str) -> String {
+    let answer = subsonic::call("getSong", &[("id".to_string(), id.to_string())]);
+    answer.ok().and_then(|body| json_text(&String::from_utf8_lossy(&body), "contentType")).unwrap_or_else(|| "*".into())
+}
+
+/// Whether casts send the songs' own files.
+fn original() -> bool {
+    matches!(rows::get(ORIGINAL), Some(Value::Switch(true)))
+}
+
+/// The song the renderer plays, casting files.
+struct Track {
+    /// 0 when unknown.
+    length_ms: u64,
+    /// Whether the renderer was told to play.
+    playing: bool,
+    /// Where the renderer was last heard to be, and when.
+    heard_ms: u64,
+    heard_at: Instant,
+    /// The renderer was heard playing it: stopping now means it ended, not that it couldn't fetch it.
+    began: bool,
+    /// Its end was told to nori, which has not moved on yet.
+    ended: bool,
+}
+
+impl Track {
+    /// Where the renderer is now, as last heard.
+    fn at(&self) -> u64 {
+        self.heard_ms + if self.playing { self.heard_at.elapsed().as_millis() as u64 } else { 0 }
+    }
+
+    fn heard(&mut self, ms: u64) {
+        (self.heard_ms, self.heard_at) = (ms, Instant::now());
+    }
+
+    /// Sets the end timer to the song's end, or stops it while there is none to wait for.
+    fn time_end(&self) {
+        match self.length_ms.checked_sub(self.at()).filter(|_| self.playing && !self.ended && self.length_ms > 0) {
+            Some(left) => timers::start(END, (left + PAST_END_MS).min(u32::MAX as u64) as u32, false, timers::When::Always),
+            None => timers::stop(END),
+        }
+    }
+}
+
+/// What the renderer is sent.
+enum Feed {
+    /// nori's final audio, served at this URL.
+    Sound(String),
+    /// The songs' own files; the song it has, once one is loaded.
+    Files(Option<Track>),
+}
+
 /// A cast that runs.
 struct Casting {
     to: Renderer,
-    /// Where nori serves the audio.
-    url: String,
+    feed: Feed,
     /// Looks in a row that found the renderer stopped while nori played.
     lost: u8,
+    volume: Option<u8>,
 }
 
 impl Casting {
@@ -87,10 +165,39 @@ impl Casting {
         self.transport("Play", &[("Speed", "1")]).map(|_| ())
     }
 
-    /// Has the renderer fetch the audio from now on.
-    fn open(&self) -> Result<(), String> {
-        self.transport("SetAVTransportURI", &[("CurrentURI", &self.url), ("CurrentURIMetaData", &upnp::didl(&self.url, MIME))])?;
+    fn seek(&self, ms: u64) -> Result<(), String> {
+        self.transport("Seek", &[("Unit", "REL_TIME"), ("Target", &upnp::clock(ms))]).map(|_| ())
+    }
+
+    /// Has the renderer fetch nori's sound from now on.
+    fn open(&self, url: &str) -> Result<(), String> {
+        let about = About { title: "nori", ..About::default() };
+        self.transport("SetAVTransportURI", &[("CurrentURI", url), ("CurrentURIMetaData", &upnp::didl(url, MIME, &about))])?;
         self.play()
+    }
+
+    /// Has the renderer fetch `song` from `url`, from `from_ms`, and play it if `play`.
+    fn load(&mut self, song: &Song, url: &str, play: bool, from_ms: u64) -> Result<(), String> {
+        let cover = media::cover_url(&song.id, COVER_PX).ok();
+        let about = About { title: &song.title, artist: &song.artist, album: &song.album, cover: cover.as_deref(), length_ms: song.duration as u64 * 1000 };
+        let item = upnp::didl(url, &mime_of(&song.id), &about);
+        self.transport("SetAVTransportURI", &[("CurrentURI", url), ("CurrentURIMetaData", &item)])?;
+        if play {
+            self.play()?;
+            // A renderer seeks only once it has the stream; one that can't starts at the beginning.
+            if from_ms >= 1000 {
+                if let Err(e) = self.seek(from_ms) {
+                    warn(&e);
+                }
+            }
+        }
+        let track = Track { length_ms: about.length_ms, playing: play, heard_ms: from_ms, heard_at: Instant::now(), began: false, ended: false };
+        self.feed = Feed::Files(Some(track));
+        self.lost = 0;
+        if play {
+            timers::start(END, LOAD_CHECK_MS, false, timers::When::Always);
+        }
+        Ok(())
     }
 
     /// PLAYING, PAUSED_PLAYBACK, TRANSITIONING, STOPPED or NO_MEDIA_PRESENT.
@@ -99,9 +206,22 @@ impl Casting {
         upnp::text(&answer, "CurrentTransportState").map(str::to_string).ok_or_else(|| "GetTransportInfo: no state".to_string())
     }
 
-    fn volume(&self) -> Option<i32> {
+    /// Where the renderer is in the song it plays.
+    fn position(&self) -> Option<u64> {
+        upnp::ms(upnp::text(&self.transport("GetPositionInfo", &[]).ok()?, "RelTime")?)
+    }
+
+    fn get_volume(&self) -> Option<i32> {
         let answer = call(self.to.rendering.as_ref()?, "RenderingControl", "GetVolume", &[("InstanceID", "0"), ("Channel", "Master")]).ok()?;
         upnp::text(&answer, "CurrentVolume")?.parse().ok()
+    }
+
+    /// Tells nori what the renderer does: casting files, nori's place in the song follows it.
+    fn report(&self) {
+        match &self.feed {
+            Feed::Files(Some(track)) => cast::report(track.playing, track.at(), self.volume),
+            _ => cast::report(session::now().playing, 0, self.volume),
+        }
     }
 }
 
@@ -151,13 +271,25 @@ impl Dlna {
         }
     }
 
-    fn start(&mut self, id: &str) {
+    /// Casts to `to`: its files when the row asks for them and the song playing has a URL, else
+    /// nori's sound.
+    fn start(&mut self, to: Renderer) {
         self.stop(true);
-        let Some(to) = self.found.iter().find(|r| r.id == id).cloned() else { return };
+        let now = session::now();
+        if let Some(song) = now.song.as_ref().filter(|_| original()) {
+            match media::stream_url(&song.id) {
+                Ok(url) => return self.start_files(to, song, &url, now.playing, now.position_ms),
+                Err(e) => log::write(log::Level::Info, &format!("{}: no file to send ({:?} {}), nori's sound instead", song.id, e.kind, e.detail)),
+            }
+        }
+        self.start_sound(to);
+    }
+
+    fn start_sound(&mut self, to: Renderer) {
         let name = to.name.clone();
         let started = audio_out::serve(Encoding::Wav).map_err(|e| format!("serve: {:?} {}", e.kind, e.detail)).and_then(|url| {
-            let casting = Casting { to, url, lost: 0 };
-            casting.open().map(|_| casting)
+            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None };
+            casting.open(&url).map(|_| casting)
         });
         match started {
             Ok(casting) => {
@@ -169,44 +301,126 @@ impl Dlna {
             }
             Err(e) => {
                 audio_out::stop();
-                warn(&format!("{name}: {e}"));
-                notices::show(notices::Tone::Problem, "failed", &[name]);
+                self.failed(&name, &e);
             }
         }
+    }
+
+    fn start_files(&mut self, to: Renderer, song: &Song, url: &str, playing: bool, position_ms: u64) {
+        let name = to.name.clone();
+        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None };
+        match casting.load(song, url, playing, position_ms) {
+            Ok(()) => {
+                cast::start(Kind::Target, &name);
+                timers::start(WATCH, FILES_WATCH_MS, true, timers::When::Always);
+                self.casting = Some(casting);
+                self.volume(0);
+            }
+            Err(e) => {
+                timers::stop(END);
+                self.failed(&name, &e);
+            }
+        }
+    }
+
+    fn failed(&self, name: &str, e: &str) {
+        warn(&format!("{name}: {e}"));
+        notices::show(notices::Tone::Problem, "failed", &[name.to_string()]);
     }
 
     /// Ends the cast. `tell`: the renderer still plays it and is told to stop.
     fn stop(&mut self, tell: bool) {
         let Some(casting) = self.casting.take() else { return };
         timers::stop(WATCH);
+        timers::stop(END);
         if tell {
             let _ = casting.transport("Stop", &[]);
         }
-        audio_out::stop();
+        if matches!(casting.feed, Feed::Sound(_)) {
+            audio_out::stop();
+        }
         cast::end();
+    }
+
+    /// Casting files, has the renderer play queue song `index` from `from_ms`, as nori plays or not. A
+    /// song with no file to send turns the cast to nori's sound.
+    fn load(&mut self, index: u32, from_ms: u64) {
+        let Some(casting) = &mut self.casting else { return };
+        let Some(song) = session::queue(index, 1).into_iter().next() else { return };
+        let playing = session::now().playing;
+        let loaded = match media::stream_url(&song.id) {
+            Ok(url) => casting.load(&song, &url, playing, from_ms),
+            Err(e) => {
+                log::write(log::Level::Info, &format!("{}: no file to send ({:?} {}), nori's sound instead", song.id, e.kind, e.detail));
+                let to = casting.to.clone();
+                self.stop(true);
+                return self.start_sound(to);
+            }
+        };
+        match loaded {
+            Ok(()) => casting.report(),
+            Err(e) => warn(&format!("{}: {e}", casting.to.name)),
+        }
+    }
+
+    /// nori moved to queue song `index`.
+    fn jumped(&mut self, index: u32) {
+        let now = session::now();
+        self.load(index, if now.index == Some(index) { now.position_ms } else { 0 });
+    }
+
+    /// nori moved to `ms` in its song. After an end nori told of, it is the same song again (repeat one).
+    fn sought(&mut self, ms: u64) {
+        let Some(Casting { feed: Feed::Files(Some(track)), .. }) = &self.casting else { return };
+        if track.ended {
+            if let Some(index) = session::now().index {
+                self.load(index, ms);
+            }
+            return;
+        }
+        let Some(casting) = &mut self.casting else { return };
+        if let Err(e) = casting.seek(ms) {
+            warn(&e);
+        }
+        if let Feed::Files(Some(track)) = &mut casting.feed {
+            track.heard(ms);
+            track.time_end();
+        }
+        casting.report();
     }
 
     /// nori paused or plays again: the renderer does what nori does now. What nori does is asked, not
     /// taken from the event: a cast that starts brings both events at once, as nori moves its output,
     /// and a renderer paused or stopped then drops the audio it had just begun to fetch.
     ///
-    /// A paused renderer reads no more, and nori closes a connection that takes nothing for two
-    /// seconds. So a renderer that was paused fetches the audio anew: told only to play on, it would
-    /// play what it held and stop at the end of a stream that is gone.
+    /// Casting nori's sound, a paused renderer reads no more, and nori closes a connection that takes
+    /// nothing for two seconds. So a renderer that was paused fetches the audio anew: told only to play
+    /// on, it would play what it held and stop at the end of a stream that is gone.
     fn follow(&mut self) {
         let Some(casting) = &mut self.casting else { return };
         casting.lost = 0;
-        let (playing, state) = (session::now().playing, casting.state());
-        log::write(log::Level::Info, &format!("{}: nori {}, the renderer {state:?}", casting.to.name, if playing { "plays" } else { "paused" }));
-        let followed = match (playing, state.as_deref()) {
-            (true, Ok("PLAYING" | "TRANSITIONING")) => Ok(()),
-            (true, _) => casting.open(),
+        let (now, state) = (session::now(), casting.state());
+        log::write(log::Level::Info, &format!("{}: nori {}, the renderer {state:?}", casting.to.name, if now.playing { "plays" } else { "paused" }));
+        let followed = match (&casting.feed, now.playing, state.as_deref()) {
+            (_, true, Ok("PLAYING" | "TRANSITIONING")) => Ok(()),
+            (Feed::Sound(url), true, _) => casting.open(&url.clone()),
+            (Feed::Files(_), true, Ok("PAUSED_PLAYBACK")) => casting.play(),
+            (Feed::Files(_), true, _) => match now.index {
+                Some(index) => return self.load(index, now.position_ms),
+                None => Ok(()),
+            },
             // Paused, the renderer is silent at once; stopped, it would play out what it holds.
-            (false, Ok("PLAYING")) => casting.transport("Pause", &[]).map(|_| ()),
-            (false, _) => Ok(()),
+            (_, false, Ok("PLAYING")) => casting.transport("Pause", &[]).map(|_| ()),
+            (_, false, _) => Ok(()),
         };
         if let Err(e) = followed {
             warn(&e);
+        }
+        if let Feed::Files(Some(track)) = &mut casting.feed {
+            let at = track.at();
+            track.heard(at);
+            track.playing = now.playing;
+            track.time_end();
         }
     }
 
@@ -218,36 +432,78 @@ impl Dlna {
             casting.lost = 0;
             return;
         }
-        match casting.state().as_deref() {
-            Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => casting.lost = 0,
-            state => {
-                casting.lost += 1;
-                if casting.lost >= LOST_AFTER {
-                    warn(&format!("{}: no longer plays the cast ({state:?})", casting.to.name));
-                    self.stop(false);
+        let state = casting.state();
+        let playing = state.as_deref() == Ok("PLAYING");
+        let position = if playing && matches!(casting.feed, Feed::Files(Some(_))) { casting.position() } else { None };
+        let Feed::Files(Some(track)) = &mut casting.feed else {
+            return match state.as_deref() {
+                Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => casting.lost = 0,
+                _ => self.lost(&state),
+            };
+        };
+        match state.as_deref() {
+            Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => {
+                casting.lost = 0;
+                track.began |= playing;
+                if let Some(ms) = position {
+                    track.heard(ms);
                 }
+                track.time_end();
+                casting.report();
             }
+            // nori moved on from the song that ended, or would have: at the queue's end it didn't.
+            _ if track.ended => {
+                (track.playing, track.ended) = (false, false);
+                track.time_end();
+                casting.report();
+            }
+            _ if track.began && track.at() + NEAR_END_MS >= track.length_ms => {
+                let at = track.length_ms;
+                track.heard(at);
+                track.ended = true;
+                session::next();
+                // nori answers with the next song; without one, the queue ended.
+                timers::start(END, LOAD_CHECK_MS, false, timers::When::Always);
+            }
+            _ => self.lost(&state),
+        }
+    }
+
+    fn lost(&mut self, state: &Result<String, String>) {
+        let Some(casting) = &mut self.casting else { return };
+        casting.lost += 1;
+        if casting.lost >= LOST_AFTER {
+            warn(&format!("{}: no longer plays the cast ({state:?})", casting.to.name));
+            self.stop(false);
         }
     }
 
     /// Moves the renderer's volume by `by` and tells nori where it is.
     fn volume(&mut self, by: i32) {
-        let Some(casting) = &self.casting else { return };
-        let (Some(control), Some(now)) = (&casting.to.rendering, casting.volume()) else { return };
+        let Some(casting) = &mut self.casting else { return };
+        let (Some(control), Some(now)) = (casting.to.rendering.clone(), casting.get_volume()) else { return };
         let next = (now + by).clamp(0, 100);
         if next != now {
-            if let Err(e) = call(control, "RenderingControl", "SetVolume", &[("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", &next.to_string())]) {
+            if let Err(e) = call(&control, "RenderingControl", "SetVolume", &[("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", &next.to_string())]) {
                 return warn(&e);
             }
         }
-        cast::report(session::now().playing, 0, Some(next as u8));
+        casting.volume = Some(next as u8);
+        casting.report();
     }
 }
 
 impl Lifecycle for Dlna {
     fn action(&mut self, id: String) {
-        if let Some(renderer) = id.strip_prefix("cast:") {
+        if let Some(renderer) = id.strip_prefix("cast:").and_then(|id| self.found.iter().find(|r| r.id == id)).cloned() {
             self.start(renderer);
+        }
+    }
+
+    /// The cast that runs goes on in the way the row now asks.
+    fn changed(&mut self, row: String, _: Value) {
+        if let Some(to) = self.casting.as_ref().filter(|_| row == ORIGINAL).map(|c| c.to.clone()) {
+            self.start(to);
         }
     }
 }
@@ -258,12 +514,16 @@ impl Hooks for Dlna {
             // Searches only when a picker could list what it finds.
             Event::OutputPicker(true) => self.search(),
             Event::PlaybackPaused | Event::PlaybackStarted => self.follow(),
-            Event::Timer(WATCH) => self.watch(),
-            Event::MediaButton(button) => match button.as_str() {
-                "cast-stop" => self.stop(true),
-                "volume-up" => self.volume(VOLUME_STEP),
-                "volume-down" => self.volume(-VOLUME_STEP),
-                _ => {}
+            Event::Timer(WATCH | END) => self.watch(),
+            Event::MediaButton(button) => match button.split_once(':') {
+                Some(("jump", index)) => index.parse().into_iter().for_each(|i| self.jumped(i)),
+                Some(("seek", ms)) => ms.parse().into_iter().for_each(|ms| self.sought(ms)),
+                _ => match button.as_str() {
+                    "cast-stop" => self.stop(true),
+                    "volume-up" => self.volume(VOLUME_STEP),
+                    "volume-down" => self.volume(-VOLUME_STEP),
+                    _ => {}
+                },
             },
             _ => {}
         }
@@ -272,10 +532,23 @@ impl Hooks for Dlna {
 
 const MANIFEST: Manifest = Manifest {
     net: &["lan"],
-    permissions: &[Permission::PlaybackRead],
+    rows: &[Row::switch(ORIGINAL, false).hint("original_hint")],
+    permissions: &[Permission::PlaybackRead, Permission::PlaybackControl, Permission::Subsonic],
     hooks: &[Hook::OutputPicker, Hook::MediaButton, Hook::PlaybackStarted, Hook::PlaybackPaused],
     category: Category::Device,
     ..Manifest::new("community.dlna")
 };
 
 nori_plugin_sdk::plugin!(Dlna, MANIFEST, lifecycle, hooks);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_answer_is_read_by_its_key() {
+        let answer = r#"{"subsonic-response":{"status":"ok","song":{"id":"a1","suffix":"flac","contentType":"audio\/flac","size":1}}}"#;
+        assert_eq!(json_text(answer, "contentType").as_deref(), Some("audio/flac"));
+        assert_eq!(json_text(answer, "transcodedContentType"), None);
+    }
+}
