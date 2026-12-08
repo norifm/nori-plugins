@@ -184,6 +184,35 @@
       ]
     },
     {
+      "id": "fm.nori.ratings",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "api": 7,
+          "released": "2026-12-08",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/ratings-0.1.0/ratings-0.1.0.noriplugin",
+          "sha256": "c89d399bad7270aa6aa0bdc48fbd4645b0284d00f5eafa5db1053016c21770c7"
+        }
+      ],
+      "name": "Ratings",
+      "about": "Rate songs and albums on a Subsonic server from their menu.",
+      "source": "https://github.com/norifm/nori-plugins/tree/ratings-0.1.0/ratings",
+      "points": [
+        "slots"
+      ],
+      "imports": [
+        "log",
+        "notices",
+        "session",
+        "subsonic",
+        "types"
+      ],
+      "net": [],
+      "category": "other",
+      "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/ratings/README.md",
+      "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/ratings/icon.png"
+    },
+    {
       "id": "fm.nori.sony",
       "versions": [
         {
