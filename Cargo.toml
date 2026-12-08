@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["dlna", "mix-tuning", "moving-covers", "sony", "soundcloud", "soundcore", "youtube-music"]
+members = ["dlna", "mix-tuning", "moving-covers", "ratings", "sony", "soundcloud", "soundcore", "youtube-music"]
 
 [workspace.package]
 edition = "2021"

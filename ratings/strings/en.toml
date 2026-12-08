@@ -1,0 +1,4 @@
+name = "Ratings"
+about = "Rate songs and albums on a Subsonic server from their menu."
+rate = "Rating"
+failed = "Could not save rating"
