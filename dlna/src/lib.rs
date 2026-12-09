@@ -42,8 +42,11 @@ const LOAD_CHECK_MS: u32 = 3000;
 const NEAR_END_MS: u64 = 3000;
 /// Looks in a row that find the renderer stopped before the cast ends.
 const LOST_AFTER: u8 = 2;
-/// What a volume key changes, of 100.
-const VOLUME_STEP: i32 = 2;
+/// The row with what a volume key changes, of 100.
+const VOLUME_STEP: &str = "volume_step";
+/// How long after nori set the renderer's volume a look at it isn't believed: some renderers answer with
+/// the volume they had for a moment.
+const VOLUME_SETTLE: Duration = Duration::from_secs(4);
 /// What a renderer holds before it plays, ms: the seek bar and lyrics move by it.
 const LATENCY_MS: u32 = 2000;
 /// What the audio is served as: WAV, which every renderer takes. nori's FLAC is no smaller (its frames
@@ -103,6 +106,14 @@ fn mime_of(id: &str) -> String {
 /// Whether casts send the songs' own files.
 fn original() -> bool {
     matches!(rows::get(ORIGINAL), Some(Value::Switch(true)))
+}
+
+/// What a volume key changes, of 100.
+fn volume_step() -> i32 {
+    match rows::get(VOLUME_STEP) {
+        Some(Value::Level(step)) => (step.round() as i32).clamp(1, 10),
+        _ => 5,
+    }
 }
 
 /// What a renderer is told of `song` at `url`: its DIDL item, and the song's length in ms.
@@ -177,7 +188,10 @@ struct Casting {
     feed: Feed,
     /// Looks in a row that found the renderer stopped while nori played.
     lost: u8,
+    /// The renderer's volume, of 100, once known; nori's own count after it sets it.
     volume: Option<u8>,
+    /// When nori last set the renderer's volume.
+    volume_set: Option<Instant>,
     /// The renderer takes the next song ahead (SetNextAVTransportURI); off once it refuses.
     gapless: bool,
     /// The renderer went on to queue song `index` by itself; nori was told and hasn't followed yet.
@@ -291,6 +305,16 @@ impl Casting {
         upnp::text(&answer, "CurrentVolume")?.parse().ok()
     }
 
+    /// Takes a volume set on the renderer itself (its remote, its app); whether it changed. A look just
+    /// after nori set it may still see the old one, and is let be.
+    fn look_at_volume(&mut self) -> bool {
+        if self.volume.is_none() || self.volume_set.is_some_and(|at| at.elapsed() < VOLUME_SETTLE) {
+            return false;
+        }
+        let Some(now) = self.get_volume().map(|v| v.clamp(0, 100) as u8) else { return false };
+        self.volume.replace(now) != Some(now)
+    }
+
     /// Tells nori what the renderer does: casting files, nori's place in the song follows it.
     fn report(&self) {
         match &self.feed {
@@ -363,7 +387,7 @@ impl Dlna {
     fn start_sound(&mut self, to: Renderer) {
         let name = to.name.clone();
         let started = audio_out::serve(Encoding::Wav).map_err(|e| format!("serve: {:?} {}", e.kind, e.detail)).and_then(|url| {
-            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None, gapless: false, moved: None };
+            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None, volume_set: None, gapless: false, moved: None };
             casting.open(&url).map(|_| casting)
         });
         match started {
@@ -372,7 +396,7 @@ impl Dlna {
                 audio_out::set_latency(LATENCY_MS);
                 timers::start(WATCH, WATCH_MS, true, timers::When::Always);
                 self.casting = Some(casting);
-                self.volume(0);
+                self.volume(|v| v);
             }
             Err(e) => {
                 audio_out::stop();
@@ -383,13 +407,13 @@ impl Dlna {
 
     fn start_files(&mut self, to: Renderer, index: u32, song: &Song, url: &str, playing: bool, position_ms: u64) {
         let name = to.name.clone();
-        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None, gapless: true, moved: None };
+        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None, volume_set: None, gapless: true, moved: None };
         match casting.load(index, song, url, playing, position_ms) {
             Ok(()) => {
                 cast::start(Kind::Target, &name);
                 timers::start(WATCH, FILES_WATCH_MS, true, timers::When::Always);
                 self.casting = Some(casting);
-                self.volume(0);
+                self.volume(|v| v);
             }
             Err(e) => {
                 timers::stop(END);
@@ -510,6 +534,9 @@ impl Dlna {
     /// It is not told to stop: what it plays now is no longer nori's.
     fn watch(&mut self) {
         let Some(casting) = &mut self.casting else { return };
+        if casting.look_at_volume() && casting.moved.is_none() {
+            casting.report();
+        }
         if !session::now().playing {
             casting.lost = 0;
             return;
@@ -571,15 +598,19 @@ impl Dlna {
         }
     }
 
-    /// Moves the renderer's volume by `by` and tells nori where it is.
-    fn volume(&mut self, by: i32) {
+    /// Sets the renderer's volume to what `to` makes of the one it has, and tells nori where it is. The
+    /// volume nori counts is the one it moves from, not a fresh look: a renderer that is slow to take a
+    /// change would answer with the old one, and the keys would put it back.
+    fn volume(&mut self, to: impl FnOnce(i32) -> i32) {
         let Some(casting) = &mut self.casting else { return };
-        let (Some(control), Some(now)) = (casting.to.rendering.clone(), casting.get_volume()) else { return };
-        let next = (now + by).clamp(0, 100);
+        let Some(control) = casting.to.rendering.clone() else { return };
+        let Some(now) = casting.volume.map(i32::from).or_else(|| casting.get_volume()) else { return };
+        let next = to(now).clamp(0, 100);
         if next != now {
             if let Err(e) = call(&control, "RenderingControl", "SetVolume", &[("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", &next.to_string())]) {
                 return warn(&e);
             }
+            casting.volume_set = Some(Instant::now());
         }
         casting.volume = Some(next as u8);
         casting.report();
@@ -616,10 +647,11 @@ impl Hooks for Dlna {
             Event::MediaButton(button) => match button.split_once(':') {
                 Some(("jump", index)) => index.parse().into_iter().for_each(|i| self.jumped(i)),
                 Some(("seek", ms)) => ms.parse().into_iter().for_each(|ms| self.sought(ms)),
+                Some(("volume", percent)) => percent.parse().into_iter().for_each(|p: i32| self.volume(|_| p)),
                 _ => match button.as_str() {
                     "cast-stop" => self.stop(true),
-                    "volume-up" => self.volume(VOLUME_STEP),
-                    "volume-down" => self.volume(-VOLUME_STEP),
+                    "volume-up" => self.volume(|v| v + volume_step()),
+                    "volume-down" => self.volume(|v| v - volume_step()),
                     _ => {}
                 },
             },
@@ -630,7 +662,7 @@ impl Hooks for Dlna {
 
 const MANIFEST: Manifest = Manifest {
     net: &["lan"],
-    rows: &[Row::switch(ORIGINAL, false).hint("original_hint")],
+    rows: &[Row::switch(ORIGINAL, false).hint("original_hint"), Row::level(VOLUME_STEP, 1.0, 10.0, 1.0, 5.0).unit("percent")],
     permissions: &[Permission::PlaybackRead, Permission::PlaybackControl, Permission::Subsonic],
     hooks: &[Hook::OutputPicker, Hook::MediaButton, Hook::PlaybackStarted, Hook::PlaybackPaused, Hook::QueueChanged],
     category: Category::Device,

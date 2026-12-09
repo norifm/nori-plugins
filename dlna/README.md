@@ -15,7 +15,8 @@ music plays there.
   seek or a pause is heard at once. Songs follow each other without a gap where the device can, except
   shuffled or repeating one song. The equalizer and AutoMix don't apply, and the device must reach your
   server. A profile without such files (YouTube Music, local files) sends nori's audio.
-- The volume keys set the device's own volume.
+- The volume keys set the device's own volume, by the step set in **Volume key step** (5% unless you
+  change it). A volume set on the device itself shows in nori within a few seconds.
 - The cast ends when the device is switched to another input or turned off.
 - The device must be on the same network as nori. On macOS, nori needs **Local Network** access in
   System Settings › Privacy & Security.
