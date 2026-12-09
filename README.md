@@ -69,4 +69,4 @@ it by the address of its `index.json`. The index format, signatures and API vers
 
 ## License
 
-AGPL-3.0-or-later, as `Cargo.toml` says.
+AGPL-3.0-or-later; the full text is in [LICENSE](LICENSE).
