@@ -280,12 +280,66 @@ struct Open {
     /// The art each playlist's card last showed, by its id: YouTube draws a mix's art anew for every
     /// answer, so its page shows the card's.
     card_art: HashMap<String, String>,
+    written: Written,
 }
 
 impl Open {
     /// Keeps the art `cards` show.
     fn keep_art(&mut self, cards: &[yt::Playlist]) {
         self.card_art.extend(cards.iter().filter_map(|p| Some((p.id.clone(), p.thumbnail.clone()?))));
+    }
+}
+
+/// The account's playlists as changed here: YouTube lists a new playlist, a new name or a deletion
+/// some seconds late, so its answers show each change until they agree with it, or for [`WRITTEN`].
+#[derive(Default)]
+struct Written(Vec<(Edit, Instant)>);
+
+enum Edit {
+    Made(yt::Playlist),
+    Named { id: String, title: String },
+    Gone(String),
+}
+
+/// How long a change to the account's playlists is laid over YouTube's answers that don't show it.
+const WRITTEN: Duration = Duration::from_secs(60);
+
+impl Edit {
+    /// Whether YouTube's `lists` show this change already.
+    fn shown(&self, lists: &[yt::Playlist]) -> bool {
+        match self {
+            Edit::Made(p) => lists.iter().any(|l| l.id == p.id),
+            Edit::Named { id, title } => lists.iter().any(|l| &l.id == id && &l.title == title),
+            Edit::Gone(id) => lists.iter().all(|l| &l.id != id),
+        }
+    }
+}
+
+impl Written {
+    fn keep(&mut self, edit: Edit, now: Instant) {
+        self.0.push((edit, now));
+    }
+
+    /// The account's `lists` with the changes YouTube doesn't show yet; those it shows are let go.
+    fn lists(&mut self, mut lists: Vec<yt::Playlist>, now: Instant) -> Vec<yt::Playlist> {
+        self.0.retain(|(edit, at)| now.duration_since(*at) < WRITTEN && !edit.shown(&lists));
+        for (edit, _) in &self.0 {
+            match edit {
+                Edit::Made(p) => lists.insert(0, p.clone()),
+                Edit::Named { id, title } => lists.iter_mut().filter(|l| &l.id == id).for_each(|l| l.title = title.clone()),
+                Edit::Gone(id) => lists.retain(|l| &l.id != id),
+            }
+        }
+        lists
+    }
+
+    /// The name last given here to playlist `id` (`VL...`), while YouTube may not show it yet.
+    fn name(&self, id: &str, now: Instant) -> Option<String> {
+        self.0.iter().rev().filter(|(_, at)| now.duration_since(*at) < WRITTEN).find_map(|(edit, _)| match edit {
+            Edit::Named { id: named, title } if named == id => Some(title.clone()),
+            Edit::Made(p) if p.id == id => Some(p.title.clone()),
+            _ => None,
+        })
     }
 }
 
@@ -392,8 +446,10 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             // A long playlist comes a page per request, one after another: what came shows meanwhile.
             Request::Playlist(id) => {
                 let art = self.open.card_art.get(raw(&id)?).cloned();
+                let name = self.open.written.name(raw(&id)?, Instant::now());
                 let shown = |mut p: yt::PlaylistPage| {
                     p.playlist.thumbnail = art.clone().or(p.playlist.thumbnail);
+                    p.playlist.title = name.clone().unwrap_or(p.playlist.title);
                     playlist_page(p)
                 };
                 let part = |p: &yt::PlaylistPage| self.host.show_playlist(&shown(p.clone()));
@@ -411,6 +467,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Request::Playlists if signed_in => {
                 let lists = self.after(block(api.library_playlists(t)))?;
                 self.open.keep_art(&lists);
+                let lists = self.open.written.lists(lists, Instant::now());
                 Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(|p| playlist(p, &[])).collect())
             }
             Request::Albums((_, _, 0)) if signed_in => Page::Albums(self.after(block(api.library_albums(t)))?.into_iter().map(album).collect()),
@@ -447,7 +504,10 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Change::CreatePlaylist((name, songs)) => {
                 self.fresh()?;
                 let r = block(self.open.api.create_playlist(&Wire(&self.host), &name, &videos(&songs)?));
-                self.after(r).map(drop)
+                let id = self.after(r)?;
+                let made = yt::Playlist { id, title: name, song_count: Some(songs.len() as u32), own: true, ..Default::default() };
+                self.open.written.keep(Edit::Made(made), Instant::now());
+                Ok(())
             }
             Change::AddToPlaylist((id, songs)) => {
                 self.fresh()?;
@@ -468,12 +528,16 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Change::RenamePlaylist((id, name)) => {
                 self.fresh()?;
                 let r = block(self.open.api.rename_playlist(&Wire(&self.host), raw(&id)?, &name));
-                self.after(r)
+                self.after(r)?;
+                self.open.written.keep(Edit::Named { id: raw(&id)?.to_string(), title: name }, Instant::now());
+                Ok(())
             }
             Change::DeletePlaylist(id) => {
                 self.fresh()?;
                 let r = block(self.open.api.delete_playlist(&Wire(&self.host), raw(&id)?));
-                self.after(r)
+                self.after(r)?;
+                self.open.written.keep(Edit::Gone(raw(&id)?.to_string()), Instant::now());
+                Ok(())
             }
             _ => Err(nowhere()),
         }

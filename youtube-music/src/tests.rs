@@ -712,3 +712,39 @@ fn a_playlist_page_keeps_its_cards_art() {
     let Page::Playlist(page) = yt.read(Request::Playlist(card.id.clone())).unwrap() else { panic!() };
     assert_eq!(page.playlist.cover, card.cover);
 }
+
+/// YouTube lists a playlist made, named or deleted here some seconds late: its lists show the change
+/// meanwhile.
+#[test]
+fn playlists_show_the_changes_made_here_at_once() {
+    let said = |body: &str| yt::Response { status: 200, body: body.as_bytes().to_vec(), set_cookies: Vec::new() };
+    let done = || said(r#"{"status":"STATUS_SUCCEEDED"}"#);
+    let lists = || answer(200, "library_playlists", &[]);
+    let mut yt = signed_in(30, vec![said(r#"{"playlistId":"PL1"}"#), done(), said("{}"), lists(), answer(200, "playlist", &[])]);
+    let own = "yt-VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs";
+    yt.write(Change::CreatePlaylist(("Mine".into(), vec!["yt-v1".into(), "yt-v2".into()]))).unwrap();
+    yt.write(Change::RenamePlaylist((own.into(), "Ours".into()))).unwrap();
+    yt.write(Change::DeletePlaylist("yt-VLLM".into())).unwrap();
+    let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
+    let shown: Vec<_> = v.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.song_count)).collect();
+    assert_eq!(shown[0], ("yt-VLPL1", "Mine", 2));
+    assert_eq!((shown[1].0, shown[1].1), (own, "Ours"));
+    assert_eq!(v.len(), 2, "the liked songs' list is gone");
+    let Page::Playlist(page) = yt.read(Request::Playlist(own.into())).unwrap() else { panic!() };
+    assert_eq!(page.playlist.name, "Ours");
+}
+
+/// A change YouTube shows, or one older than a minute, is no longer laid over its lists.
+#[test]
+fn changes_go_once_youtube_shows_them() {
+    let listed = |id: &str, title: &str| yt::Playlist { id: id.into(), title: title.into(), ..Default::default() };
+    let t0 = Instant::now();
+    let mut w = Written::default();
+    w.keep(Edit::Named { id: "VL1".into(), title: "New".into() }, t0);
+    w.keep(Edit::Gone("VL2".into()), t0);
+    let caught_up = w.lists(vec![listed("VL1", "New"), listed("VL2", "Gone")], t0);
+    assert_eq!(caught_up.len(), 1);
+    assert_eq!(w.0.len(), 1, "only the deletion YouTube doesn't show yet stays");
+    assert_eq!(w.lists(vec![listed("VL2", "Gone")], t0 + WRITTEN).len(), 1, "a minute on, YouTube's list stands");
+    assert!(w.0.is_empty());
+}

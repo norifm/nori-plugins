@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-music"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "innertube-music",
  "nori-plugin-sdk",
