@@ -412,13 +412,20 @@ impl<H: Host + Sync> YouTube<H> {
         Ok(asked)
     }
 
-    fn search(&mut self, query: &str, tracks_only: bool) -> Result<yt::SearchResults, Error> {
+    fn search(&mut self, query: &str, songs: u32, albums: u32, artists: u32) -> Result<yt::SearchResults, Error> {
+        let tracks_only = albums == 0 && artists == 0;
         let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         if let Some(results) = self.open.recent.search(&key, tracks_only, Instant::now()) {
             return Ok(results.clone());
         }
         let (api, wire) = (&self.open.api, &Wire(&self.host));
-        let answer = if tracks_only { block(api.search_tracks(wire, query)) } else { block(api.search(wire, query)) };
+        let answer = if tracks_only {
+            block(api.search_tracks(wire, query))
+        } else if songs == 0 {
+            block(api.search(wire, query))
+        } else {
+            block(api.search_progressive(wire, query, |r| self.host.show_search(&found(r, songs, albums, artists))))
+        };
         let results = self.after(answer)?;
         let searches = &mut self.open.recent.searches;
         if searches.len() == 8 {
@@ -499,7 +506,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 Page::OneSong(found.and_then(song))
             }
             Request::Search((query, songs, albums, artists)) => {
-                let r = self.search(&query, albums == 0 && artists == 0)?;
+                let r = self.search(&query, songs, albums, artists)?;
                 self.open.keep_art(&r.playlists);
                 Page::Found(found(r, songs, albums, artists))
             }
@@ -667,6 +674,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
 }
 
 const MANIFEST: Manifest = Manifest {
+    search_parts: true,
     net: &[
         "music.youtube.com",
         // The streams' player.

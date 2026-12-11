@@ -37,6 +37,10 @@ impl Host for Fake {
 
     fn log(&self, _: &str) {}
 
+    fn show_search(&self, _: &Found) {
+        panic!("a synchronous search finishes before suggestions")
+    }
+
     fn show_playlist(&self, page: &PlaylistPage) {
         self.shown.lock().unwrap().push((page.songs.len(), self.asked.lock().unwrap().len()));
     }
