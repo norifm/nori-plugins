@@ -372,7 +372,13 @@ impl<H: Host + Sync> YouTube<H> {
             }
         }
         let r = block(self.open.api.artist(&Wire(&self.host), raw(id)?));
-        let (page, info) = artist_page(self.after(r)?);
+        let mut p = self.after(r)?;
+        // The videos of the artist's own channel are the artist's too; unfound, the page goes without them.
+        if let Ok(Some(channel)) = block(self.open.api.channel_of(&Wire(&self.host), &p)) {
+            let videos: Vec<yt::Song> = channel.top_songs.into_iter().filter(|v| !p.top_songs.iter().any(|s| s.video_id == v.video_id)).collect();
+            p.top_songs.extend(videos);
+        }
+        let (page, info) = artist_page(p);
         let (asked, other) = if about { (Page::About(info), Page::Artist(page)) } else { (Page::Artist(page), Page::About(info)) };
         self.open.artist = Some(ArtistHalf { id: id.to_string(), page: other, at: now });
         Ok(asked)

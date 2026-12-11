@@ -163,7 +163,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music#d1f17f69cca83bb1baeeac3e471ad18d29bf6d02"
+source = "git+https://github.com/filipton/innertube-music#9ed619002fd82706cdc1f5d1baf29251ff2eaac6"
 dependencies = [
  "serde_json",
  "sha1_smol",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-music"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "innertube-music",
  "nori-plugin-sdk",
