@@ -111,7 +111,7 @@ fn song(s: yt::Song) -> Option<Song> {
         genre: None,
         starred: s.liked,
         external: false,
-        explicit: Explicit::Unknown,
+        explicit: if s.explicit { Explicit::Explicit } else { Explicit::Unknown },
         replay_gain: None,
         bpm: 0,
         rating: 0,
