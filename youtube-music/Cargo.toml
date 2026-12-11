@@ -1,6 +1,6 @@
 [package]
 name = "youtube-music"
-version = "0.8.10"
+version = "0.8.11"
 edition.workspace = true
 license.workspace = true
 

@@ -442,7 +442,8 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 Page::OneSong(found.and_then(song))
             }
             Request::Search((query, songs, albums, artists)) => {
-                let r = self.after(block(api.search(t, &query)))?;
+                let results = if albums == 0 && artists == 0 { block(api.search_tracks(t, &query)) } else { block(api.search(t, &query)) };
+                let r = self.after(results)?;
                 self.open.keep_art(&r.playlists);
                 Page::Found(found(r, songs, albums, artists))
             }

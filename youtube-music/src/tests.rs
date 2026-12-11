@@ -202,6 +202,15 @@ fn another_profile_never_uses_its_cookies() {
     assert_eq!(stored(&yt).unwrap().cookies, SESSION, "the first profile's stays");
 }
 
+#[test]
+fn song_search_skips_the_album_filter_and_keeps_playlists() {
+    let mut yt = youtube(vec![answer(200, "search_all", &[]), answer(200, "search_songs", &[]), answer(200, "search_artists", &[]), answer(200, "queue", &[])]);
+    let Page::Found(v) = yt.read(Request::Search(("daft punk".into(), 2, 0, 0))).unwrap() else { panic!() };
+    assert_eq!(v.songs.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Fragments of Time (feat. Todd Edwards)", "Aerodynamic"]);
+    assert_eq!(v.playlists[0].id, "yt-VLPLqP3lYoQXDt7bqs9876k5BLSeTihDiyCu");
+    assert_eq!(yt.host.asked.lock().unwrap().iter().filter(|r| r.url.contains("/search?")).count(), 3);
+}
+
 /// A search keeps at most as many songs, albums and artists as asked, and its playlists under `yt-` ids.
 #[test]
 fn a_search_is_cut_to_the_counts_asked() {
