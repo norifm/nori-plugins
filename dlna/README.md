@@ -17,7 +17,8 @@ music plays there.
   server. A profile without such files (YouTube Music, local files) sends nori's audio.
 - The volume keys set the device's own volume, by the step set in **Volume key step** (5% unless you
   change it). A volume set on the device itself shows in nori within a few seconds.
-- The cast ends when the device is switched to another input or turned off.
+- If you leave the network or turn off the device, nori returns to the default output even when
+  playback is paused. Switching inputs on the device also ends the cast during playback.
 - The device must be on the same network as nori. On macOS, nori needs **Local Network** access in
   System Settings › Privacy & Security.
 - The audio goes out as lossless WAV, so the device must play WAV. Tested with a Yamaha R-N602 from

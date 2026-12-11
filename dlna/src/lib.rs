@@ -40,7 +40,7 @@ const PAST_END_MS: u64 = 500;
 const LOAD_CHECK_MS: u32 = 3000;
 /// How close to its end a song that stopped counts as ended, ms.
 const NEAR_END_MS: u64 = 3000;
-/// Looks in a row that find the renderer stopped before the cast ends.
+/// Consecutive checks that find the renderer unreachable or unexpectedly stopped.
 const LOST_AFTER: u8 = 2;
 /// The row with what a volume key changes, of 100.
 const VOLUME_STEP: &str = "volume_step";
@@ -182,11 +182,19 @@ enum Feed {
     Files(Option<Track>),
 }
 
+#[derive(Debug, PartialEq)]
+enum Check {
+    Wait,
+    Follow,
+    Next,
+    QueueEnd,
+    Disconnect,
+}
+
 /// A cast that runs.
 struct Casting {
     to: Renderer,
     feed: Feed,
-    /// Looks in a row that found the renderer stopped while nori played.
     lost: u8,
     /// The renderer's volume, of 100, once known; nori's own count after it sets it.
     volume: Option<u8>,
@@ -199,6 +207,11 @@ struct Casting {
 }
 
 impl Casting {
+    fn new(to: Renderer, feed: Feed) -> Self {
+        let gapless = matches!(feed, Feed::Files(_));
+        Self { to, feed, lost: 0, volume: None, volume_set: None, gapless, moved: None }
+    }
+
     fn transport(&self, action: &str, args: &[(&str, &str)]) -> Result<String, String> {
         call(&self.to.transport, "AVTransport", action, &[&[("InstanceID", "0")], args].concat())
     }
@@ -244,7 +257,23 @@ impl Casting {
     /// PLAYING, PAUSED_PLAYBACK, TRANSITIONING, STOPPED or NO_MEDIA_PRESENT.
     fn state(&self) -> Result<String, String> {
         let answer = self.transport("GetTransportInfo", &[])?;
-        upnp::text(&answer, "CurrentTransportState").map(str::to_string).ok_or_else(|| "GetTransportInfo: no state".to_string())
+        upnp::text(&answer, "CurrentTransportState").filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| "GetTransportInfo: no state".to_string())
+    }
+
+    /// Only a reply from the renderer can confirm that a file finished.
+    fn check(&mut self, playing: bool, state: Option<&str>) -> Check {
+        let check = match (state, &self.feed) {
+            (Some(_), _) if !playing => Check::Wait,
+            (Some("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK"), _) => Check::Follow,
+            (Some("STOPPED" | "NO_MEDIA_PRESENT"), Feed::Files(Some(track))) if track.ended => Check::QueueEnd,
+            (Some("STOPPED" | "NO_MEDIA_PRESENT"), Feed::Files(Some(track))) if track.began && track.at() + NEAR_END_MS >= track.length_ms => Check::Next,
+            _ => {
+                self.lost += 1;
+                return if self.lost >= LOST_AFTER { Check::Disconnect } else { Check::Wait };
+            }
+        };
+        self.lost = 0;
+        check
     }
 
     /// Where the renderer is in the song it plays, and that song's URL, where it says them.
@@ -305,14 +334,16 @@ impl Casting {
         upnp::text(&answer, "CurrentVolume")?.parse().ok()
     }
 
-    /// Takes a volume set on the renderer itself (its remote, its app); whether it changed. A look just
-    /// after nori set it may still see the old one, and is let be.
+    /// Reports volume changes from the renderer and returns whether it answered.
     fn look_at_volume(&mut self) -> bool {
         if self.volume.is_none() || self.volume_set.is_some_and(|at| at.elapsed() < VOLUME_SETTLE) {
             return false;
         }
         let Some(now) = self.get_volume().map(|v| v.clamp(0, 100) as u8) else { return false };
-        self.volume.replace(now) != Some(now)
+        if self.volume.replace(now) != Some(now) && self.moved.is_none() {
+            self.report();
+        }
+        true
     }
 
     /// Tells nori what the renderer does: casting files, nori's place in the song follows it.
@@ -387,7 +418,7 @@ impl Dlna {
     fn start_sound(&mut self, to: Renderer) {
         let name = to.name.clone();
         let started = audio_out::serve(Encoding::Wav).map_err(|e| format!("serve: {:?} {}", e.kind, e.detail)).and_then(|url| {
-            let casting = Casting { to, feed: Feed::Sound(url.clone()), lost: 0, volume: None, volume_set: None, gapless: false, moved: None };
+            let casting = Casting::new(to, Feed::Sound(url.clone()));
             casting.open(&url).map(|_| casting)
         });
         match started {
@@ -407,7 +438,7 @@ impl Dlna {
 
     fn start_files(&mut self, to: Renderer, index: u32, song: &Song, url: &str, playing: bool, position_ms: u64) {
         let name = to.name.clone();
-        let mut casting = Casting { to, feed: Feed::Files(None), lost: 0, volume: None, volume_set: None, gapless: true, moved: None };
+        let mut casting = Casting::new(to, Feed::Files(None));
         match casting.load(index, song, url, playing, position_ms) {
             Ok(()) => {
                 cast::start(Kind::Target, &name);
@@ -502,8 +533,10 @@ impl Dlna {
     /// on, it would play what it held and stop at the end of a stream that is gone.
     fn follow(&mut self) {
         let Some(casting) = &mut self.casting else { return };
-        casting.lost = 0;
         let (now, state) = (session::now(), casting.state());
+        if state.is_ok() {
+            casting.lost = 0;
+        }
         log::write(log::Level::Info, &format!("{}: nori {}, the renderer {state:?}", casting.to.name, if now.playing { "plays" } else { "paused" }));
         let followed = match (&casting.feed, now.playing, state.as_deref()) {
             (_, true, Ok("PLAYING" | "TRANSITIONING")) => Ok(()),
@@ -534,25 +567,30 @@ impl Dlna {
     /// It is not told to stop: what it plays now is no longer nori's.
     fn watch(&mut self) {
         let Some(casting) = &mut self.casting else { return };
-        if casting.look_at_volume() && casting.moved.is_none() {
-            casting.report();
-        }
-        if !session::now().playing {
+        let nori_playing = session::now().playing;
+        // While paused, a volume reply already tells us the renderer is reachable.
+        if !nori_playing && casting.look_at_volume() {
             casting.lost = 0;
             return;
         }
         let state = casting.state();
-        let playing = state.as_deref() == Ok("PLAYING");
+        if nori_playing && state.is_ok() {
+            casting.look_at_volume();
+        }
+        let check = casting.check(nori_playing, state.as_deref().ok());
+        let playing = nori_playing && state.as_deref() == Ok("PLAYING");
         let (position, uri) = if playing && matches!(casting.feed, Feed::Files(Some(_))) { casting.position() } else { (None, None) };
-        let Feed::Files(Some(track)) = &mut casting.feed else {
-            return match state.as_deref() {
-                Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => casting.lost = 0,
-                _ => self.lost(&state),
-            };
-        };
-        match state.as_deref() {
-            Ok("PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") => {
-                casting.lost = 0;
+        match (check, &mut casting.feed) {
+            (Check::Disconnect, _) => {
+                warn(&format!("{}: no longer plays the cast ({state:?})", casting.to.name));
+                if state.is_err() {
+                    // The picker shows the cast target again as soon as the cast ends.
+                    self.found.retain(|r| r.id != casting.to.id || r.transport != casting.to.transport);
+                    self.offer();
+                }
+                self.stop(false);
+            }
+            (Check::Follow, Feed::Files(Some(track))) => {
                 // The renderer went on to the next song by itself: it says so, or it plays the start of a
                 // song after this one should have ended. nori follows it.
                 let over = track.length_ms > 0 && track.at() >= track.length_ms && position.is_some_and(|ms| ms + NEAR_END_MS < track.length_ms);
@@ -572,12 +610,12 @@ impl Dlna {
                 casting.queue_next();
             }
             // nori moved on from the song that ended, or would have: at the queue's end it didn't.
-            _ if track.ended => {
+            (Check::QueueEnd, Feed::Files(Some(track))) => {
                 (track.playing, track.ended) = (false, false);
                 track.time_end();
                 casting.report();
             }
-            _ if track.began && track.at() + NEAR_END_MS >= track.length_ms => {
+            (Check::Next, Feed::Files(Some(track))) => {
                 let at = track.length_ms;
                 track.heard(at);
                 track.ended = true;
@@ -585,16 +623,7 @@ impl Dlna {
                 // nori answers with the next song; without one, the queue ended.
                 timers::start(END, LOAD_CHECK_MS, false, timers::When::Always);
             }
-            _ => self.lost(&state),
-        }
-    }
-
-    fn lost(&mut self, state: &Result<String, String>) {
-        let Some(casting) = &mut self.casting else { return };
-        casting.lost += 1;
-        if casting.lost >= LOST_AFTER {
-            warn(&format!("{}: no longer plays the cast ({state:?})", casting.to.name));
-            self.stop(false);
+            _ => {}
         }
     }
 
@@ -674,6 +703,36 @@ nori_plugin_sdk::plugin!(Dlna, MANIFEST, lifecycle, hooks);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn casting(feed: Feed) -> Casting {
+        let to = Renderer { id: "1".into(), name: "speaker".into(), transport: "http://speaker/".into(), rendering: None };
+        Casting::new(to, feed)
+    }
+
+    fn file_at_end() -> Feed {
+        Feed::Files(Some(Track { index: 0, length_ms: 60_000, playing: true, heard_ms: 60_000, heard_at: Instant::now(), began: true, ended: false, next: None }))
+    }
+
+    #[test]
+    fn only_consecutive_missed_replies_end_a_cast() {
+        for (playing, reply, expected) in [(false, "STOPPED", Check::Wait), (true, "PLAYING", Check::Follow)] {
+            for feed in [Feed::Sound("stream".into()), file_at_end()] {
+                let mut cast = casting(feed);
+                assert_eq!(cast.check(playing, None), Check::Wait);
+                assert_eq!(cast.check(playing, Some(reply)), expected);
+                assert_eq!(cast.check(playing, None), Check::Wait);
+                assert_eq!(cast.check(playing, None), Check::Disconnect);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_stop_can_finish_a_file() {
+        for (state, expected) in [("STOPPED", Check::Next), ("NO_MEDIA_PRESENT", Check::Next), ("", Check::Wait), ("UNKNOWN", Check::Wait)] {
+            let mut cast = casting(file_at_end());
+            assert_eq!(cast.check(true, Some(state)), expected, "{state:?}");
+        }
+    }
 
     #[test]
     fn a_json_answer_is_read_by_its_key() {
