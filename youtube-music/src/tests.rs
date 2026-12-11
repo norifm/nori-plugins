@@ -114,6 +114,12 @@ fn rotated_ago(k: &Kept) -> u64 {
 
 const ROTATE: &str = "https://accounts.youtube.com/RotateCookies";
 const BROWSE: &str = "https://music.youtube.com/youtubei/v1/browse";
+/// youtube.com's own browse, which the library's playlist list also asks.
+const WEB_BROWSE: &str = "https://www.youtube.com/youtubei/v1/browse";
+/// youtube.com's library with no playlist of its own to add.
+fn nothing_added() -> yt::Response {
+    answer(200, "", &[])
+}
 const ACCOUNT_MENU: &str = "https://music.youtube.com/youtubei/v1/account/account_menu";
 
 #[test]
@@ -370,20 +376,20 @@ fn the_session_is_rotated_before_it_goes_stale() {
     let kept = stored(&yt).unwrap();
     assert!(kept.cookies.contains("ts2") && rotated_ago(&kept) < 5);
 
-    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[])]);
+    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), nothing_added()]);
     let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
     assert_eq!(v.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["yt-VLLM", "yt-VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs"]);
-    assert_eq!(urls(&yt), [BROWSE], "rotated 30 s ago: not again");
+    assert_eq!(urls(&yt), [BROWSE, WEB_BROWSE], "rotated 30 s ago: not again");
 }
 
 /// A rotation that fails without a refusal keeps the session and is not asked again before each call,
 /// only once it is due again.
 #[test]
 fn a_failed_rotation_waits_until_it_is_due_again() {
-    let mut yt = signed_in(601, vec![answer(500, "", &[]), answer(200, "library_albums", &[]), answer(200, "library_playlists", &[])]);
+    let mut yt = signed_in(601, vec![answer(500, "", &[]), answer(200, "library_albums", &[]), answer(200, "library_playlists", &[]), nothing_added()]);
     assert!(yt.read(Request::Albums((AlbumSort::Alphabetical, 60, 0))).is_ok());
     assert!(yt.read(Request::Playlists).is_ok());
-    assert_eq!(urls(&yt), [ROTATE, BROWSE, BROWSE]);
+    assert_eq!(urls(&yt), [ROTATE, BROWSE, BROWSE, WEB_BROWSE]);
     assert!(!stored(&yt).unwrap().ended, "still signed in");
 }
 
@@ -391,7 +397,7 @@ fn a_failed_rotation_waits_until_it_is_due_again() {
 /// another's page name who made them.
 #[test]
 fn only_the_accounts_own_playlists_name_no_owner() {
-    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), answer(200, "playlist", &[])]);
+    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), nothing_added(), answer(200, "playlist", &[])]);
     let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
     assert_eq!(v.iter().find(|p| p.id == "yt-VLLM").unwrap().owner.as_deref(), Some("YouTube Music"));
     let Page::Playlist(theirs) = yt.read(Request::Playlist("yt-VLx".into())).unwrap() else { panic!() };
@@ -420,6 +426,16 @@ fn a_long_playlist_shows_each_page_as_it_comes() {
     assert!(0 < one && one < two && two < whole.songs.len(), "{one}, {two} of {}", whole.songs.len());
 }
 
+/// Playlists saved on youtube.com, which YouTube Music's library leaves out, are listed after its own,
+/// naming the channels that made them.
+#[test]
+fn playlists_saved_on_youtube_are_listed() {
+    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), answer(200, "youtube_library_playlists", &[])]);
+    let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
+    let listed: Vec<(&str, Option<&str>, u32)> = v.iter().map(|p| (p.id.as_str(), p.owner.as_deref(), p.song_count)).collect();
+    assert_eq!(listed[2..], [("yt-VLPLmyownmix01", None, 201), ("yt-VLPL4qIyW8RUjK0JtUGqL6DwaoVhxI7H_b4g", Some("lekturek.pl"), 26), ("yt-VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc", Some("Pasja informatyki"), 7)]);
+}
+
 /// The account's saved podcast episodes are no playlist of nori's.
 #[test]
 fn the_podcast_list_is_left_out() {
@@ -443,14 +459,14 @@ fn rotated_cookies_from_any_answer_are_kept() {
 fn a_transient_failure_keeps_the_session() {
     let mut yt = signed_in(601, vec![]);
     assert!(yt.read(Request::Playlists).is_err());
-    assert_eq!(urls(&yt), [ROTATE, BROWSE]);
+    assert_eq!(urls(&yt), [ROTATE, BROWSE, WEB_BROWSE]);
     let kept = stored(&yt).unwrap();
     assert!(!kept.ended && rotated_ago(&kept) >= 601, "still due: asked again next time");
     assert_eq!(yt.account_state(), AccountState::SignedIn);
 
-    let mut yt = signed_in(30, vec![answer(401, "", &[]), answer(200, "", &["__Secure-1PSIDTS=ts2"]), answer(200, "library_playlists", &[])]);
+    let mut yt = signed_in(30, vec![answer(401, "", &[]), answer(200, "", &["__Secure-1PSIDTS=ts2"]), answer(200, "library_playlists", &[]), nothing_added()]);
     assert!(matches!(yt.read(Request::Playlists), Ok(Page::Playlists(v)) if v.len() == 2));
-    assert_eq!(urls(&yt), [BROWSE, ROTATE, BROWSE], "one refusal: rotated and asked again");
+    assert_eq!(urls(&yt), [BROWSE, ROTATE, BROWSE, WEB_BROWSE], "one refusal: rotated and asked again");
     assert_eq!(yt.account_state(), AccountState::SignedIn);
     assert!(stored(&yt).unwrap().cookies.contains("ts2"));
 }
@@ -651,22 +667,22 @@ fn served_as(yt: &YouTube<Fake>, n: usize) -> Option<String> {
 /// the profile opens again, until the account's own is chosen again.
 #[test]
 fn a_channel_chosen_is_served() {
-    let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[]), answer(200, "library_playlists", &[])]);
+    let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[]), answer(200, "library_playlists", &[]), nothing_added()]);
     let picture = |p: &str| Some(format!("https://yt3.ggpht.com/{p}=w{{size}}-h{{size}}-p-l90-rj"));
     assert_eq!(listed(&mut yt), [("Ada".into(), Some("@ada".into()), picture("ada"), true), ("Ada's covers".into(), Some("@adacovers".into()), picture("covers"), false)]);
     yt.choose_identity(1).unwrap();
     yt.read(Request::Playlists).unwrap();
-    assert_eq!(urls(&yt), ["https://www.youtube.com/youtubei/v1/account/accounts_list", BROWSE]);
+    assert_eq!(urls(&yt), ["https://www.youtube.com/youtubei/v1/account/accounts_list", BROWSE, WEB_BROWSE]);
     assert_eq!(served_as(&yt, 1).as_deref(), Some("100000000000000000001"));
 
     let store = yt.host.store.lock().unwrap().clone();
-    let mut again = opened(store, vec![answer(200, "library_playlists", &[]), answer(200, "accounts_list", &[]), answer(200, "library_playlists", &[])]);
+    let mut again = opened(store, vec![answer(200, "library_playlists", &[]), nothing_added(), answer(200, "accounts_list", &[]), answer(200, "library_playlists", &[]), nothing_added()]);
     again.read(Request::Playlists).unwrap();
     assert_eq!(served_as(&again, 0).as_deref(), Some("100000000000000000001"), "kept for the profile");
     assert_eq!(listed(&mut again).iter().map(|c| c.3).collect::<Vec<_>>(), [false, true]);
     again.choose_identity(0).unwrap();
     again.read(Request::Playlists).unwrap();
-    assert_eq!(served_as(&again, 2), None, "the account's own");
+    assert_eq!(served_as(&again, 3), None, "the account's own");
 }
 
 /// The account's picture is the channel served now's, the channels listed once for it.
@@ -704,7 +720,7 @@ fn a_song_is_shared_as_its_video() {
 /// YouTube draws a mix's art anew for each answer: a playlist's page shows the art its card showed.
 #[test]
 fn a_playlist_page_keeps_its_cards_art() {
-    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), answer(200, "playlist", &[]), answer(200, "playlist", &[])]);
+    let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), nothing_added(), answer(200, "playlist", &[]), answer(200, "playlist", &[])]);
     let Page::Playlists(cards) = yt.read(Request::Playlists).unwrap() else { panic!() };
     let card = cards.iter().find(|p| p.cover.is_some()).unwrap();
     let Page::Playlist(unseen) = yt.read(Request::Playlist("yt-VLunseen".into())).unwrap() else { panic!() };
@@ -720,7 +736,7 @@ fn playlists_show_the_changes_made_here_at_once() {
     let said = |body: &str| yt::Response { status: 200, body: body.as_bytes().to_vec(), set_cookies: Vec::new() };
     let done = || said(r#"{"status":"STATUS_SUCCEEDED"}"#);
     let lists = || answer(200, "library_playlists", &[]);
-    let mut yt = signed_in(30, vec![said(r#"{"playlistId":"PL1"}"#), done(), said("{}"), lists(), answer(200, "playlist", &[])]);
+    let mut yt = signed_in(30, vec![said(r#"{"playlistId":"PL1"}"#), done(), said("{}"), lists(), nothing_added(), answer(200, "playlist", &[])]);
     let own = "yt-VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs";
     yt.write(Change::CreatePlaylist(("Mine".into(), vec!["yt-v1".into(), "yt-v2".into()]))).unwrap();
     yt.write(Change::RenamePlaylist((own.into(), "Ours".into()))).unwrap();
