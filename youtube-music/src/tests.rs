@@ -146,6 +146,10 @@ fn radio_reads_youtubes_watch_queue() {
         ("yt-djV11Xbc914", "Take On Me", 212),
     ]);
     assert!(yt.host.asked.lock().unwrap()[0].url.contains("/next?"));
+    let Page::OneSong(Some(seed)) = yt.read(Request::Song(songs[0].id.clone())).unwrap() else { panic!() };
+    assert_eq!(seed.id, songs[0].id);
+    assert_eq!(asked(&yt), 1);
+    assert!(yt.read(Request::Song(songs[1].id.clone())).is_err());
 }
 
 #[test]
@@ -220,6 +224,41 @@ fn a_search_is_cut_to_the_counts_asked() {
     assert_eq!(v.albums.len(), 3);
     assert_eq!(v.artists.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["yt-UCRr1xG_2WIDs18a6cIiCxeA"]);
     assert_eq!(v.playlists.iter().map(|p| (p.id.as_str(), p.comment.as_deref())).collect::<Vec<_>>(), [("yt-VLPLqP3lYoQXDt7bqs9876k5BLSeTihDiyCu", Some("TimeStats • 223 views"))]);
+}
+
+#[test]
+fn returning_to_a_search_uses_its_results_for_the_open_profile() {
+    let mut yt = youtube(vec![answer(200, "search_all", &[]), answer(200, "search_songs", &[]), answer(200, "search_albums", &[]), answer(200, "search_artists", &[]), answer(200, "queue", &[])]);
+    let search = || Request::Search((" DAFT  punk ".into(), 1, 0, 0));
+    let Page::Found(first) = yt.read(Request::Search(("daft punk".into(), 2, 1, 1))).unwrap() else { panic!() };
+    let count = asked(&yt);
+    let Page::Found(last) = yt.read(search()).unwrap() else { panic!() };
+    assert_eq!(last.songs.len(), 1);
+    assert_eq!(last.songs[0].id, first.songs[0].id);
+    assert!(last.albums.is_empty() && last.artists.is_empty());
+    assert_eq!(asked(&yt), count);
+    yt.open(profile("other"));
+    assert!(yt.read(search()).is_err());
+    assert!(asked(&yt) > count);
+}
+
+#[test]
+fn a_song_search_does_not_replace_a_full_search() {
+    let mut yt = youtube(vec![answer(200, "search_all", &[]), answer(200, "search_songs", &[]), answer(200, "search_artists", &[]), answer(200, "queue", &[])]);
+    yt.read(Request::Search(("q".into(), 1, 0, 0))).unwrap();
+    assert!(yt.read(Request::Search(("q".into(), 1, 1, 1))).is_err());
+}
+
+#[test]
+fn old_queries_and_other_channels_are_fetched_again() {
+    let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[]), answer(200, "search_all", &[]), answer(200, "search_songs", &[]), answer(200, "search_artists", &[]), answer(200, "queue", &[])]);
+    listed(&mut yt);
+    let search = || Request::Search(("q".into(), 1, 0, 0));
+    yt.read(search()).unwrap();
+    let at = yt.open.recent.searches[0].at;
+    assert!(yt.open.recent.search("q", true, at + RECENT).is_none());
+    yt.choose_identity(1).unwrap();
+    assert!(yt.read(search()).is_err());
 }
 
 /// An album's page counts its songs and their length; an id that is not YouTube's asks nothing.

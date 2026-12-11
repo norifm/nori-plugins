@@ -63,6 +63,9 @@ impl<H: Host + Sync> YouTube<H> {
             Some(k) => self.host.set(&key, &serde_json::to_vec(k).unwrap_or_default()),
             None => self.host.remove(&key),
         }
+        if self.signed_in() != kept.as_ref().is_some_and(|k| !k.ended) {
+            self.open.forget_pages();
+        }
         self.open.kept = kept;
     }
 
@@ -92,6 +95,7 @@ impl<H: Host + Sync> YouTube<H> {
         }
         if let Some(newer) = stored(&self.host, &self.open.profile).filter(|l| *l != kept) {
             self.open.api.set_cookies((!newer.ended).then(|| yt::Cookies::parse(&newer.cookies)));
+            self.open.forget_pages();
             self.open.kept = Some(newer.clone());
             if newer.ended || !yt::auth::rotation_due(newer.rotated_at, now) {
                 return;

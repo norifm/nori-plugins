@@ -9,7 +9,7 @@ mod account;
 mod channel;
 mod host;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use innertube_music as yt;
@@ -261,6 +261,28 @@ impl Streams {
     }
 }
 
+/// Keep the last few queries as typed, before the screen cuts each list to size.
+#[derive(Default)]
+struct Recent {
+    searches: VecDeque<Search>,
+    radio: Option<(String, Instant, Vec<yt::Song>)>,
+}
+
+const RECENT: Duration = Duration::from_secs(60);
+
+struct Search {
+    query: String,
+    at: Instant,
+    tracks_only: bool,
+    results: yt::SearchResults,
+}
+
+impl Recent {
+    fn search(&self, query: &str, tracks_only: bool, now: Instant) -> Option<&yt::SearchResults> {
+        self.searches.iter().rev().find(|s| s.query == query && (!s.tracks_only || tracks_only) && now.duration_since(s.at) < RECENT).map(|s| &s.results)
+    }
+}
+
 /// The profile open: its id, innertube-music's session (the visitor id, the account's cookies), the
 /// session as kept, whether an ended one was asked about again, and the streams resolved so far.
 #[derive(Default)]
@@ -272,6 +294,7 @@ struct Open {
     /// When a rotation last failed without ending the session; the next waits a whole period.
     rotation_failed: Option<u64>,
     streams: Streams,
+    recent: Recent,
     /// The account's channels as last listed, which `choose-identity` picks from.
     channels: Vec<yt::Channel>,
     /// The half of an artist's page not yet handed to nori, which reads the page and its about part
@@ -284,6 +307,11 @@ struct Open {
 }
 
 impl Open {
+    fn forget_pages(&mut self) {
+        self.recent = Recent::default();
+        self.artist = None;
+    }
+
     /// Keeps the art `cards` show.
     fn keep_art(&mut self, cards: &[yt::Playlist]) {
         self.card_art.extend(cards.iter().filter_map(|p| Some((p.id.clone(), p.thumbnail.clone()?))));
@@ -384,6 +412,35 @@ impl<H: Host + Sync> YouTube<H> {
         Ok(asked)
     }
 
+    fn search(&mut self, query: &str, tracks_only: bool) -> Result<yt::SearchResults, Error> {
+        let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if let Some(results) = self.open.recent.search(&key, tracks_only, Instant::now()) {
+            return Ok(results.clone());
+        }
+        let (api, wire) = (&self.open.api, &Wire(&self.host));
+        let answer = if tracks_only { block(api.search_tracks(wire, query)) } else { block(api.search(wire, query)) };
+        let results = self.after(answer)?;
+        let searches = &mut self.open.recent.searches;
+        if searches.len() == 8 {
+            searches.pop_front();
+        }
+        searches.push_back(Search { query: key, at: Instant::now(), tracks_only, results: results.clone() });
+        Ok(results)
+    }
+
+    /// The song and its radio come from the same watch queue.
+    fn radio(&mut self, id: &str) -> Result<Vec<yt::Song>, Error> {
+        let video = raw(id)?;
+        if let Some((seed, at, songs)) = &self.open.recent.radio {
+            if seed == video && at.elapsed() < RECENT {
+                return Ok(songs.clone());
+            }
+        }
+        let songs = self.after(block(self.open.api.radio(&Wire(&self.host), video)))?;
+        self.open.recent.radio = Some((video.to_string(), Instant::now(), songs.clone()));
+        Ok(songs)
+    }
+
     /// The stream `video` plays from, asked of YouTube unless one is kept.
     fn stream(&mut self, video: &str) -> Result<yt::Stream, Error> {
         let now = Instant::now();
@@ -435,15 +492,14 @@ impl<H: Host + Sync> Provider for YouTube<H> {
         let signed_in = self.signed_in();
         let (api, t) = (&self.open.api, &Wire(&self.host));
         Ok(match request {
-            Request::SimilarSongs((id, count)) => Page::Songs(songs(self.after(block(api.radio(t, raw(&id)?)))?).into_iter().take(count as usize).collect()),
+            Request::SimilarSongs((id, count)) => Page::Songs(songs(self.radio(&id)?).into_iter().take(count as usize).collect()),
             Request::Song(id) => {
                 let video = raw(&id)?;
-                let found = self.after(block(api.radio(t, video)))?.into_iter().find(|s| s.video_id == video);
+                let found = self.radio(&id)?.into_iter().find(|s| s.video_id == video);
                 Page::OneSong(found.and_then(song))
             }
             Request::Search((query, songs, albums, artists)) => {
-                let results = if albums == 0 && artists == 0 { block(api.search_tracks(t, &query)) } else { block(api.search(t, &query)) };
-                let r = self.after(results)?;
+                let r = self.search(&query, albums == 0 && artists == 0)?;
                 self.open.keep_art(&r.playlists);
                 Page::Found(found(r, songs, albums, artists))
             }
@@ -495,6 +551,9 @@ impl<H: Host + Sync> Provider for YouTube<H> {
     fn write(&mut self, change: Change) -> Result<(), Error> {
         if !self.signed_in() {
             return Err(nowhere());
+        }
+        if !matches!(change, Change::Scrobble(_)) {
+            self.open.forget_pages();
         }
         match change {
             Change::Star((StarKind::Song, id, on)) => {

@@ -59,6 +59,7 @@ impl<H: Host + Sync> YouTube<H> {
             Some(_) => self.host.set(&key(&self.open.profile), &serde_json::to_vec(&Chosen { page_id: page_id.clone() }).unwrap_or_default()),
             None => self.host.remove(&key(&self.open.profile)),
         }
+        self.open.forget_pages();
         self.open.api.set_channel(page_id);
         Ok(())
     }
@@ -67,6 +68,7 @@ impl<H: Host + Sync> YouTube<H> {
     pub(crate) fn forget_channel(&mut self) {
         self.host.remove(&key(&self.open.profile));
         self.open.channels.clear();
+        self.open.forget_pages();
         self.open.api.set_channel(None);
     }
 }
