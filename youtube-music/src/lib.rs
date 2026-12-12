@@ -399,10 +399,10 @@ impl<H: Host + Sync> YouTube<H> {
                 return Ok(k.page);
             }
         }
-        let r = block(self.open.api.artist(&Wire(&self.host), raw(id)?));
-        let mut p = self.after(r)?;
+        let r = block(self.open.api.artist_with_channel(&Wire(&self.host), raw(id)?));
+        let (mut p, channel) = self.after(r)?;
         // The videos of the artist's own channel are the artist's too; unfound, the page goes without them.
-        if let Ok(Some(channel)) = block(self.open.api.channel_of(&Wire(&self.host), &p)) {
+        if let Some(channel) = channel {
             let videos: Vec<yt::Song> = channel.top_songs.into_iter().filter(|v| !p.top_songs.iter().any(|s| s.video_id == v.video_id)).collect();
             p.top_songs.extend(videos);
         }
@@ -435,7 +435,6 @@ impl<H: Host + Sync> YouTube<H> {
         Ok(results)
     }
 
-    /// The song and its radio come from the same watch queue.
     fn radio(&mut self, id: &str) -> Result<Vec<yt::Song>, Error> {
         let video = raw(id)?;
         if let Some((seed, at, songs)) = &self.open.recent.radio {
@@ -502,7 +501,12 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Request::SimilarSongs((id, count)) => Page::Songs(songs(self.radio(&id)?).into_iter().take(count as usize).collect()),
             Request::Song(id) => {
                 let video = raw(&id)?;
-                let found = self.radio(&id)?.into_iter().find(|s| s.video_id == video);
+                let known = self.open.recent.radio.as_ref().filter(|(_, at, _)| at.elapsed() < RECENT)
+                    .and_then(|(_, _, rows)| rows.iter().find(|s| s.video_id == video)).cloned();
+                let found = match known {
+                    Some(row) => Some(row),
+                    None => self.after(block(api.song(t, video)))?,
+                };
                 Page::OneSong(found.and_then(song))
             }
             Request::Search((query, songs, albums, artists)) => {

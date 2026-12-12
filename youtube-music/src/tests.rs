@@ -153,15 +153,28 @@ fn radio_reads_youtubes_watch_queue() {
     let Page::OneSong(Some(seed)) = yt.read(Request::Song(songs[0].id.clone())).unwrap() else { panic!() };
     assert_eq!(seed.id, songs[0].id);
     assert_eq!(asked(&yt), 1);
-    assert!(yt.read(Request::Song(songs[1].id.clone())).is_err());
+    let Page::OneSong(Some(next)) = yt.read(Request::Song(songs[1].id.clone())).unwrap() else { panic!() };
+    assert_eq!(next.id, songs[1].id);
+    assert_eq!(asked(&yt), 1);
+    assert!(yt.read(Request::Song("yt-missing".into())).is_err());
 }
 
 #[test]
-fn a_song_is_read_from_its_watch_queue() {
-    let mut yt = youtube(vec![answer(200, "radio", &[])]);
+fn a_song_does_not_load_a_radio_station() {
+    let mut yt = youtube(vec![answer(200, "queue", &[])]);
+    let Page::OneSong(Some(s)) = yt.read(Request::Song("yt-hHZ4ej144rc".into())).unwrap() else { panic!() };
+    assert_eq!(s.id, "yt-hHZ4ej144rc");
+    assert!(s.duration > 0);
+    assert_eq!(asked(&yt), 1);
+    assert!(yt.host.asked.lock().unwrap()[0].url.contains("/music/get_queue?"));
+}
+
+#[test]
+fn a_song_absent_from_the_queue_uses_radio() {
+    let mut yt = youtube(vec![answer(200, "queue", &[]), answer(200, "radio", &[])]);
     let Page::OneSong(Some(s)) = yt.read(Request::Song("yt-djV11Xbc914".into())).unwrap() else { panic!() };
     assert_eq!((s.id.as_str(), s.title.as_str(), s.duration), ("yt-djV11Xbc914", "Take On Me", 212));
-    assert_eq!(asked(&yt), 1);
+    assert_eq!(asked(&yt), 2);
 }
 
 #[test]
