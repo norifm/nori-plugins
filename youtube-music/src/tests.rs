@@ -314,7 +314,14 @@ fn one_browse_answers_an_artists_page_and_its_about() {
     assert!(matches!(yt.read(Request::Artist(ID.into())), Ok(Page::Artist(_))));
     assert_eq!(asked(&yt), 3 * one, "read again: asked again");
     assert!(matches!(yt.read(Request::ArtistAbout("yt-UCother".into())), Ok(Page::About(_))));
-    assert_eq!(asked(&yt), 4 * one, "another artist's about");
+    // An alias can have a different number of release shelves. Count the
+    // requested overview itself, independently of those lookups.
+    let requests = yt.host.asked.lock().unwrap();
+    let overviews = requests[3 * one..].iter().filter(|r| {
+        let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        body["browseId"] == "UCother"
+    });
+    assert_eq!(overviews.count(), 1, "another artist's about");
 }
 
 /// The Singles & EPs shelf's cards say what each is; the Albums shelf's say only the year.
