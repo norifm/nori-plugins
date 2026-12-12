@@ -11,6 +11,7 @@ use crate::YouTube;
 
 /// Leave enough time to finish loading a song opened just before expiry.
 const MARGIN: Duration = Duration::from_secs(5 * 60);
+const MAX_STREAMS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct Streams {
@@ -29,9 +30,20 @@ impl Streams {
         self.kept.get(video).filter(|e| !e.refused && now < e.until).map(|e| &e.stream.format)
     }
 
-    fn keep(&mut self, video: &str, stream: yt::Stream, now: Instant) {
-        let until = now + stream.expires_in.saturating_sub(MARGIN);
-        self.kept.retain(|_, e| now < e.until);
+    fn keep(&mut self, video: &str, mut stream: yt::Stream, now: Instant) {
+        self.kept.retain(|id, e| id != video && now < e.until);
+        let Some(until) = now.checked_add(stream.expires_in.saturating_sub(MARGIN)).filter(|&t| t > now) else { return };
+        if self.kept.len() == MAX_STREAMS {
+            if let Some(id) = self.kept.iter().min_by_key(|(_, entry)| entry.until).map(|(id, _)| id.clone()) {
+                self.kept.remove(&id);
+            }
+        }
+        // Only a refused Premium Opus stream can use an alternate URL.
+        if stream.format.itag == 774 {
+            stream.formats.retain(|f| f.itag == 141);
+        } else {
+            stream.formats = Vec::new();
+        }
         self.kept.insert(video.to_string(), Entry { stream, until, refused: false });
     }
 
@@ -137,4 +149,23 @@ fn a_stream_is_kept_until_shortly_before_it_expires() {
     streams.keep("v", s.clone(), t0);
     streams.keep("w", s, t0 + Duration::from_secs(30_000));
     assert_eq!(streams.kept.len(), 1);
+}
+
+#[test]
+fn the_stream_cache_only_keeps_usable_backups() {
+    let now = Instant::now();
+    let audio = |itag| yt::Format { itag, url: format!("u{itag}"), mime: "audio/webm".into(), bit_rate: 1, length: None };
+    let mut streams = Streams::default();
+    for (video, itag, backups) in [("standard", 251, vec![]), ("premium", 774, vec![audio(141)])] {
+        let stream = yt::Stream { format: audio(itag), formats: vec![audio(itag), audio(141), audio(140)], expires_in: Duration::from_secs(3600) };
+        streams.keep(video, stream, now);
+        assert_eq!(streams.kept[video].stream.formats, backups);
+    }
+    for i in 0..64 {
+        streams.keep(&i.to_string(), yt::Stream { format: audio(251), formats: vec![], expires_in: Duration::from_secs(3600) }, now);
+    }
+    assert_eq!(streams.kept.len(), 64);
+    assert!(streams.get("63", now).is_some());
+    streams.keep("63", yt::Stream { format: audio(251), formats: vec![], expires_in: Duration::MAX }, now);
+    assert!(streams.get("63", now).is_none());
 }
