@@ -64,7 +64,7 @@ impl<H: Host + Sync> YouTube<H> {
             None => self.host.remove(&key),
         }
         if self.signed_in() != kept.as_ref().is_some_and(|k| !k.ended) {
-            self.open.forget_pages();
+            self.open.forget_identity();
         }
         self.open.kept = kept;
     }
@@ -84,7 +84,7 @@ impl<H: Host + Sync> YouTube<H> {
         Ok(())
     }
 
-    fn fresh_session(&mut self, now: u64) {
+    pub(crate) fn fresh_session(&mut self, now: u64) {
         let Some(mut kept) = self.open.kept.clone() else { return };
         if kept.ended {
             return self.recheck(kept);
@@ -95,7 +95,7 @@ impl<H: Host + Sync> YouTube<H> {
         }
         if let Some(newer) = stored(&self.host, &self.open.profile).filter(|l| *l != kept) {
             self.open.api.set_cookies((!newer.ended).then(|| yt::Cookies::parse(&newer.cookies)));
-            self.open.forget_pages();
+            self.open.forget_identity();
             self.open.kept = Some(newer.clone());
             if newer.ended || !yt::auth::rotation_due(newer.rotated_at, now) {
                 return;

@@ -4,7 +4,7 @@ use std::future::Future;
 
 use innertube_music as yt;
 use nori_plugin_sdk::types::{Error, Found, Header, PlaylistPage};
-use nori_plugin_sdk::{fetching, http, log, parts, store};
+use nori_plugin_sdk::{cache, fetching, http, log, parts, store};
 
 /// nori's HTTP, the plugin's store and its log.
 pub(crate) trait Host {
@@ -16,6 +16,8 @@ pub(crate) trait Host {
     fn get(&self, key: &str) -> Option<Vec<u8>>;
     fn set(&self, key: &str, value: &[u8]);
     fn remove(&self, key: &str);
+    fn cached_player(&self) -> Option<Vec<u8>>;
+    fn cache_player(&self, value: Option<&[u8]>);
     fn log(&self, line: &str);
     fn show_search(&self, matches: &Found);
     /// The playlist read now, as far as it is known, shown before the whole comes.
@@ -27,8 +29,15 @@ pub(crate) trait Host {
 pub(crate) struct Nori;
 
 /// A body goes as a JSON POST, as innertube-music sends every one.
-fn request(r: yt::Request) -> http::Request {
-    let method = if r.body.is_some() { http::Method::Post } else { http::Method::Get };
+fn request(mut r: yt::Request) -> http::Request {
+    let method = if r.body.is_some() {
+        if r.header("Content-Type").is_none() {
+            r.headers.push(("Content-Type".into(), "application/json".into()));
+        }
+        http::Method::Post
+    } else {
+        http::Method::Get
+    };
     let headers = r.headers.into_iter().map(|(name, value)| Header { name, value }).collect();
     http::Request { method, url: r.url, headers, body: r.body.map(String::into_bytes), timeout_ms: None }
 }
@@ -38,7 +47,24 @@ fn response(a: http::Response) -> yt::Response {
     yt::Response { status: a.status, body: a.body, set_cookies }
 }
 
+const PLAYER: &str = "player-v1";
+
 impl Host for Nori {
+    fn cached_player(&self) -> Option<Vec<u8>> {
+        cache::get(PLAYER)
+    }
+
+    fn cache_player(&self, value: Option<&[u8]>) {
+        match value {
+            Some(bytes) => {
+                if let Err(e) = cache::put(PLAYER, bytes) {
+                    self.log(&format!("could not cache the YouTube player: {}", e.detail));
+                }
+            }
+            None => cache::remove(PLAYER),
+        }
+    }
+
     fn fetch(&self, r: yt::Request) -> Result<yt::Response, Error> {
         http::fetch(&request(r)).map(response)
     }
@@ -90,4 +116,14 @@ impl<H: Host + Sync> yt::Http for Wire<'_, H> {
 /// `f`'s answer, its requests waited for together.
 pub(crate) fn block<F: Future>(f: F) -> F::Output {
     fetching::run(f)
+}
+
+#[test]
+fn only_posts_declare_json_once() {
+    for headers in [vec![], vec![("content-type".into(), "application/json".into())]] {
+        let post = request(yt::Request { headers, body: Some("{}".into()), ..Default::default() });
+        let types: Vec<_> = post.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("Content-Type")).map(|h| h.value.as_str()).collect();
+        assert_eq!(types, ["application/json"]);
+    }
+    assert!(request(yt::Request::default()).headers.is_empty());
 }

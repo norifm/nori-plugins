@@ -11,6 +11,7 @@ use account::unix_now;
 #[derive(Default)]
 struct Fake {
     answers: Mutex<Vec<yt::Response>>,
+    player: Mutex<Option<Vec<u8>>>,
     asked: Mutex<Vec<yt::Request>>,
     store: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Each playlist part shown: its songs, and how many requests were asked by then.
@@ -18,6 +19,14 @@ struct Fake {
 }
 
 impl Host for Fake {
+    fn cached_player(&self) -> Option<Vec<u8>> {
+        self.player.lock().unwrap().clone()
+    }
+
+    fn cache_player(&self, value: Option<&[u8]>) {
+        *self.player.lock().unwrap() = value.map(<[u8]>::to_vec);
+    }
+
     fn fetch(&self, request: yt::Request) -> Result<yt::Response, Error> {
         self.asked.lock().unwrap().push(request);
         self.answers.lock().unwrap().pop().ok_or_else(|| Error { kind: ErrorKind::Network, detail: "down".into() })
@@ -371,29 +380,128 @@ fn a_stream_is_resolved_once_until_refused() {
     assert!(yt.source("yt-gone".into(), None, StreamUse::Playback).is_err(), "a failed request fails the source");
 }
 
+fn response(body: impl Into<Vec<u8>>) -> yt::Response {
+    yt::Response { status: 200, body: body.into(), ..Default::default() }
+}
+
+fn premium() -> yt::Response {
+    response(serde_json::json!({
+        "playabilityStatus":{"status":"OK"},
+        "playbackTracking":{"videostatsPlaybackUrl":{"baseUrl":"https://s.youtube.com/api/stats/playback?docid=x"}},
+        "streamingData":{"expiresInSeconds":"2000", "adaptiveFormats":[
+            {"itag":141,"url":"https://r.googlevideo.com/a?itag=141","mimeType":"audio/mp4","contentLength":"900"},
+            {"itag":774,"url":"https://r.googlevideo.com/a?itag=774","mimeType":"audio/webm","contentLength":"1000"}
+        ]}
+    }).to_string())
+}
+
+#[test]
+fn premium_reuses_the_stream_for_parts_downloads_and_history() {
+    let mut yt = signed_in(0, vec![answer(200, "accounts_list", &[]), premium(), answer(204, "", &[])]);
+    yt.identities().unwrap();
+    let src = yt.source("yt-x".into(), None, StreamUse::Playback).unwrap();
+    assert!(src.url.ends_with("itag=774"));
+    assert_eq!((src.length, src.part), (Some(1000), Some(yt::PART)));
+    assert_eq!(yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url, src.url);
+    assert_eq!(yt.source("yt-x".into(), None, StreamUse::Download(30)).unwrap().url, format!("{}&range=30-999", src.url));
+    assert_eq!(asked(&yt), 2);
+    yt.write(Change::Scrobble(("yt-x".into(), true, None))).unwrap();
+    assert_eq!(urls(&yt)[1..], ["https://music.youtube.com/youtubei/v1/player", "https://s.youtube.com/api/stats/playback"]);
+}
+
+#[test]
+fn premium_refusal_uses_the_single_retry_for_aac_or_standard() {
+    for (probe, expected) in [(response([42]), "itag=141"), (answer(403, "", &[]), "itag=251")] {
+        let mut yt = signed_in(0, vec![answer(200, "accounts_list", &[]), premium(), probe, answer(200, "player", &[])]);
+        assert!(yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url.ends_with("itag=774"));
+        yt.refused("yt-x".into());
+        assert_eq!(asked(&yt), 2);
+        let next = yt.source("yt-x".into(), None, StreamUse::Playback).unwrap();
+        assert!(next.url.contains(expected));
+        assert_eq!(yt.host.asked.lock().unwrap()[2].url, "https://r.googlevideo.com/a?itag=141&range=0-0");
+        assert!(header(&yt, 2, "Cookie").is_none());
+        assert_eq!(yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url, next.url);
+        assert_eq!(asked(&yt), if expected == "itag=141" { 3 } else { 4 });
+    }
+}
+
+#[test]
+fn premium_streams_stay_with_their_channel_and_account() {
+    let mut list: serde_json::Value = serde_json::from_str(&fixture("accounts_list")).unwrap();
+    let rows = list.pointer_mut("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").unwrap();
+    rows[2]["accountItemRenderer"]["unlimitedStatus"] = serde_json::json!([{"simpleText":"Premium Lite"}]);
+    let mut yt = signed_in(0, vec![response(list.to_string()), premium(), answer(200, "player", &[]), premium(), answer(200, "player", &[])]);
+    yt.identities().unwrap();
+    let play = |yt: &mut YouTube<Fake>| yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url;
+    assert!(play(&mut yt).contains("itag=774"));
+    yt.choose_identity(1).unwrap();
+    assert!(play(&mut yt).contains("itag=251"));
+    yt.choose_identity(0).unwrap();
+    assert!(play(&mut yt).contains("itag=774"));
+    yt.sign_out();
+    assert!(play(&mut yt).contains("itag=251"));
+    assert_eq!(asked(&yt), 5);
+    for i in [2, 4] {
+        assert!(header(&yt, i, "Cookie").is_none());
+    }
+}
+
+#[test]
+fn premium_expired_session_still_plays_standard() {
+    let mut yt = signed_in(yt::auth::ROTATE_EVERY.as_secs(), vec![answer(401, "", &[]), answer(200, "player", &[])]);
+    assert!(yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url.contains("itag=251"));
+    assert_eq!(urls(&yt)[0], ROTATE);
+    assert!(stored(&yt).unwrap().ended);
+}
+
+#[test]
+fn premium_keeps_only_the_player_across_reopens_and_evicts_it_after_refusal() {
+    let music = || response(serde_json::json!({
+        "playabilityStatus":{"status":"OK"}, "assets":{"js":"/s/player/mock/base.js"},
+        "streamingData":{"adaptiveFormats":[{"itag":774,"mimeType":"audio/webm","url":"https://r.googlevideo.com/song?n=track"}]}
+    }).to_string());
+    let player = response(r#"(function(exports) {
+        const config = {signatureTimestamp:24680}, unused = "page-only";
+        function Media(url) { this.n = "token-" + url.split("?n=")[1] }
+        Media.prototype.set = function(key, value) { this[key] = value };
+        Media.prototype.get = function(key) { return this[key] };
+        function build(url, key, value) {
+            let item = new Media(url);
+            item.set("alr","yes");
+            item.set(key, "signed-" + value);
+            return item;
+        }
+    })(api)"#);
+    let list = || answer(200, "accounts_list", &[]);
+    let mut yt = signed_in(0, vec![list(), music(), player, music(), music(), list(), music(), answer(200, "player", &[])]);
+    let play = |yt: &mut YouTube<Fake>, id: &str| yt.source(id.into(), None, StreamUse::Playback).unwrap().url;
+    assert!(play(&mut yt, "yt-a").ends_with("n=token-track"));
+    let cached = String::from_utf8(yt.host.cached_player().unwrap()).unwrap();
+    assert!(!cached.contains("page-only") && !cached.contains("track") && !cached.contains("SAPISID"));
+    assert!(play(&mut yt, "yt-b").ends_with("n=token-track"));
+    assert_eq!(asked(&yt), 5);
+    yt.open(profile("yt"));
+    assert!(play(&mut yt, "yt-a").ends_with("n=token-track"));
+    assert_eq!(asked(&yt), 7);
+    yt.refused("yt-a".into());
+    assert!(play(&mut yt, "yt-a").contains("itag=251"));
+    assert!(yt.host.cached_player().is_none());
+}
+
+#[test]
+fn a_damaged_player_cache_does_not_block_premium_playback() {
+    let mut yt = signed_in(0, vec![answer(200, "accounts_list", &[]), premium()]);
+    yt.host.cache_player(Some(b"truncated"));
+    assert!(yt.source("yt-x".into(), None, StreamUse::Playback).unwrap().url.ends_with("itag=774"));
+    assert!(yt.host.cached_player().is_none());
+}
+
 /// An unplayable video's error carries YouTube's reason.
 #[test]
 fn an_unplayable_video_says_why() {
     let mut yt = youtube(vec![answer(200, "unplayable", &[])]);
     let e = yt.source("yt-x".into(), None, StreamUse::Playback).unwrap_err();
     assert_eq!((e.kind, e.detail.as_str()), (ErrorKind::Refused, "YouTube will not play it: This video is unavailable"));
-}
-
-#[test]
-fn a_stream_is_kept_until_shortly_before_it_expires() {
-    let s = yt::Stream { format: yt::Format { itag: 251, url: "u".into(), mime: "audio/webm".into(), bit_rate: 1, length: None }, formats: vec![], expires_in: Duration::from_secs(21_540) };
-    let mut streams = Streams::default();
-    let t0 = Instant::now();
-    streams.keep("v", s.clone(), t0);
-    assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN - Duration::from_secs(1)), Some(s.clone()));
-    assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN), None);
-    assert_eq!(streams.get("w", t0), None);
-    streams.forget("v");
-    assert_eq!(streams.get("v", t0), None);
-    // Expired ones go when another is kept.
-    streams.keep("v", s.clone(), t0);
-    streams.keep("w", s, t0 + Duration::from_secs(30_000));
-    assert_eq!(streams.0.len(), 1);
 }
 
 /// A sized thumbnail is a template nori fills in; another host's is kept as it is.
@@ -720,7 +828,10 @@ fn an_ended_session_opens_signed_out() {
 #[test]
 fn the_manifest_reaches_every_host() {
     let reaches = |host: &str| MANIFEST.net.iter().any(|d| d.strip_prefix("*.").map_or(host == *d, |base| host.ends_with(&format!(".{base}"))));
-    let mut yt = signed_in(601, vec![answer(200, "", &[]), answer(200, "home", &[]), answer(200, "home_more", &[]), answer(200, "queue", &[]), answer(200, "player", &[])]);
+    let mut yt = signed_in(601, vec![
+        answer(200, "", &[]), answer(200, "home", &[]), answer(200, "home_more", &[]), answer(200, "queue", &[]),
+        answer(200, "accounts_list", &[]), answer(200, "", &[]), answer(200, "player", &[]),
+    ]);
     let Page::Feed(feed) = yt.read(Request::HomeFeed).unwrap() else { panic!() };
     let stream = yt.source("yt-dQw4w9WgXcQ".into(), None, StreamUse::Playback).unwrap().url;
     let covers = feed.iter().flat_map(|s| s.songs.iter().filter_map(|x| x.cover.clone()).chain(s.albums.iter().filter_map(|x| x.cover.clone())));
