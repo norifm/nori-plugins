@@ -278,6 +278,15 @@ struct Search {
 }
 
 impl Recent {
+    fn song(&self, video: &str, now: Instant) -> Option<&yt::Song> {
+        self.radio.as_ref().filter(|(_, at, _)| now.duration_since(*at) < RECENT)
+            .and_then(|(_, _, rows)| rows.iter().find(|s| s.video_id == video))
+            .or_else(|| self.searches.iter().rev().filter(|s| now.duration_since(s.at) < RECENT)
+                .flat_map(|s| &s.results.songs)
+                .find(|s| s.video_id == video && !s.live && !s.video && s.duration > 0
+                    && s.album.is_some() && s.thumbnail.is_some() && !s.artists.is_empty()))
+    }
+
     fn search(&self, query: &str, tracks_only: bool, now: Instant) -> Option<&yt::SearchResults> {
         self.searches.iter().rev().find(|s| s.query == query && (!s.tracks_only || tracks_only) && now.duration_since(s.at) < RECENT).map(|s| &s.results)
     }
@@ -501,10 +510,8 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Request::SimilarSongs((id, count)) => Page::Songs(songs(self.radio(&id)?).into_iter().take(count as usize).collect()),
             Request::Song(id) => {
                 let video = raw(&id)?;
-                let known = self.open.recent.radio.as_ref().filter(|(_, at, _)| at.elapsed() < RECENT)
-                    .and_then(|(_, _, rows)| rows.iter().find(|s| s.video_id == video)).cloned();
-                let found = match known {
-                    Some(row) => Some(row),
+                let found = match self.open.recent.song(video, Instant::now()) {
+                    Some(row) => Some(row.clone()),
                     None => self.after(block(api.song(t, video)))?,
                 };
                 Page::OneSong(found.and_then(song))

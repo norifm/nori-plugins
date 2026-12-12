@@ -247,8 +247,15 @@ fn a_search_is_cut_to_the_counts_asked() {
 fn returning_to_a_search_uses_its_results_for_the_open_profile() {
     let mut yt = youtube(vec![answer(200, "search_all", &[]), answer(200, "search_songs", &[]), answer(200, "search_albums", &[]), answer(200, "search_artists", &[]), answer(200, "queue", &[])]);
     let search = || Request::Search((" DAFT  punk ".into(), 1, 0, 0));
-    let Page::Found(first) = yt.read(Request::Search(("daft punk".into(), 2, 1, 1))).unwrap() else { panic!() };
+    let Page::Found(first) = yt.read(Request::Search(("daft punk".into(), 10, 1, 1))).unwrap() else { panic!() };
     let count = asked(&yt);
+    let track = first.songs.iter().find(|s| s.title == "Robot Rock (Edit)").unwrap();
+    let Page::OneSong(Some(selected)) = yt.read(Request::Song(track.id.clone())).unwrap() else { panic!() };
+    same(&selected, track);
+    let recent = &yt.open.recent;
+    let at = recent.searches[0].at;
+    assert!(recent.song(raw(&track.id).unwrap(), at + RECENT).is_none());
+    assert!(recent.song(raw(&first.songs[0].id).unwrap(), at).is_none(), "look up the missing album");
     let Page::Found(last) = yt.read(search()).unwrap() else { panic!() };
     assert_eq!(last.songs.len(), 1);
     assert_eq!(last.songs[0].id, first.songs[0].id);
