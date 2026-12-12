@@ -660,9 +660,8 @@ const MANIFEST: Manifest = Manifest {
     ],
     signin: &["*.youtube.com"],
     category: Category::Service,
-    // The sizes YouTube Music's own pages ask for, which its image server keeps ready; others it
-    // makes when asked, a few hundred milliseconds later.
-    cover_sizes: &[226, 544, 1200],
+    // Request row art at nori's 320 px. Keep the high-resolution player artwork.
+    cover_sizes: &[226, 320, 544, 1200],
     song_link: Some(SongLink { ids: ID_PREFIX, url: "https://music.youtube.com/watch?v={id}" }),
     ..Manifest::new("fm.nori.youtube-music")
 };
