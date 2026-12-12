@@ -18,17 +18,24 @@ If your Google account has more than one channel, choose one in the profile's **
 Signed in, Favorites holds your liked songs, and a favorite song is a like on YouTube Music. Favorite
 albums and artists stay on this device. Playlists you make in nori are private on YouTube Music.
 
+## Audio quality
+
+With YouTube Music Premium, nori tries higher quality Opus first, then AAC. If YouTube offers neither
+for a song, nori uses standard audio. You get standard audio with Premium Lite or when signed out.
+
+Downloads use the same quality as playback. Higher quality uses more data and storage.
+The quality limits in nori do not apply to YouTube Music.
+
 ## What it sends
 
-nori sends your searches and what you open and play to YouTube. Signed in, every request carries your
-session's cookies, which nori keeps on this device and renews when YouTube asks. Each song you play goes
-into your YouTube history, which YouTube's recommendations learn from.
+nori sends your searches and what you open and play to YouTube. When you sign in, nori keeps your
+session cookies on this device and uses them for account requests and Premium audio. Songs you play
+go into your YouTube history and influence your recommendations.
 
 ## Good to know
 
 - This is best effort: YouTube can stop it working at any time.
-- YouTube has one file for each song, so nori's quality settings do not apply to it. nori fetches the
-  next song ahead, in full.
+- nori fetches the next song ahead, in full.
 - Live videos are left out.
 - Albums, Artists and Songs show the first page of each.
 - Signing in through a plugin may be against YouTube Music's terms. Music still plays without signing in.

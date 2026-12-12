@@ -8,6 +8,7 @@
 mod account;
 mod channel;
 mod host;
+mod playback;
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use nori_plugin_sdk::{Category, Manifest, Provider, SongLink};
 
 use account::Kept;
 use host::{block, Host, Nori, Wire};
+use playback::Streams;
 
 /// Prefix of every YouTube id in nori (songs, albums, artists, playlists): nori's stream store and
 /// cover cache are shared by all profiles.
@@ -234,33 +236,6 @@ fn shelf(s: yt::Shelf) -> Option<Shelf> {
     Some(f)
 }
 
-/// A stream is asked again this long before YouTube stops serving it, so a song opened just before
-/// still loads whole.
-const MARGIN: Duration = Duration::from_secs(5 * 60);
-
-/// The streams resolved so far, by video, until they expire.
-#[derive(Default)]
-struct Streams(HashMap<String, (yt::Stream, Instant)>);
-
-impl Streams {
-    /// `video`'s stream while it is still served at `now`.
-    fn get(&self, video: &str, now: Instant) -> Option<yt::Stream> {
-        self.0.get(video).filter(|(_, until)| now < *until).map(|(s, _)| s.clone())
-    }
-
-    /// Keeps `stream` for `video`, resolved at `now`; drops those expired.
-    fn keep(&mut self, video: &str, stream: yt::Stream, now: Instant) {
-        let until = now + stream.expires_in.saturating_sub(MARGIN);
-        self.0.retain(|_, (_, u)| now < *u);
-        self.0.insert(video.to_string(), (stream, until));
-    }
-
-    /// YouTube refused `video`'s URL: it is asked again next time.
-    fn forget(&mut self, video: &str) {
-        self.0.remove(video);
-    }
-}
-
 /// Keep the last few queries as typed, before the screen cuts each list to size.
 #[derive(Default)]
 struct Recent {
@@ -307,6 +282,11 @@ struct Open {
 }
 
 impl Open {
+    fn forget_identity(&mut self) {
+        self.streams = Streams::default();
+        self.forget_pages();
+    }
+
     fn forget_pages(&mut self) {
         self.recent = Recent::default();
         self.artist = None;
@@ -445,18 +425,6 @@ impl<H: Host + Sync> YouTube<H> {
         let songs = self.after(block(self.open.api.radio(&Wire(&self.host), video)))?;
         self.open.recent.radio = Some((video.to_string(), Instant::now(), songs.clone()));
         Ok(songs)
-    }
-
-    /// The stream `video` plays from, asked of YouTube unless one is kept.
-    fn stream(&mut self, video: &str) -> Result<yt::Stream, Error> {
-        let now = Instant::now();
-        if let Some(s) = self.open.streams.get(video, now) {
-            return Ok(s);
-        }
-        let s = block(self.open.api.player(&Wire(&self.host), video)).map_err(error)?;
-        self.host.log(&format!("YouTube stream of {video}: itag {}, {}", s.format.itag, s.format.mime));
-        self.open.streams.keep(video, s.clone(), now);
-        Ok(s)
     }
 }
 
@@ -620,23 +588,13 @@ impl<H: Host + Sync> Provider for YouTube<H> {
         }
     }
 
-    /// YouTube's file as it is, whatever `max_kbps` asks: it has no other. YouTube sends a range longer
-    /// than [`yt::PART`] (or one without an end) at about the speed it plays, so playback asks in parts;
-    /// a download asks for the rest of the file from where it resumes as a range in the URL, which
-    /// YouTube sends at full speed.
     fn source(&mut self, id: String, _max_kbps: Option<u32>, use_: StreamUse) -> Result<StreamSource, Error> {
-        let s = self.stream(raw(&id)?)?;
-        let length = s.format.length.filter(|&n| n > 0);
-        let url = match (use_, length) {
-            (StreamUse::Download(from), Some(n)) if from < n => format!("{}&range={from}-{}", s.format.url, n - 1),
-            _ => s.format.url,
-        };
-        Ok(StreamSource { url, length, part: Some(yt::PART) })
+        self.stream(raw(&id)?, use_)
     }
 
     fn refused(&mut self, id: String) {
         if let Some(video) = raw_id(&id) {
-            self.open.streams.forget(video);
+            self.open.streams.refused(video);
         }
     }
 
@@ -679,6 +637,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
 
 const MANIFEST: Manifest = Manifest {
     search_parts: true,
+    cache_mb: 1,
     net: &[
         "music.youtube.com",
         // The streams' player.
