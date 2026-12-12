@@ -18,7 +18,7 @@ use nori_plugin_sdk::provider::{
     AccountState, Change, Field, FieldSpec, Identity, IdentityKind, LibrarySection, Page, Profile, ProfileRules, ProviderInfo, Request, SignInResult, SignInWay, StarKind, StreamSource, StreamUse,
 };
 use nori_plugin_sdk::types::{Album, AlbumPage, Artist, ArtistAbout, ArtistPage, ArtistRef, Error, ErrorKind, Explicit, Found, Playlist, PlaylistPage, ReleaseKind, Shelf, Song};
-use nori_plugin_sdk::{Category, Manifest, Provider, SongLink};
+use nori_plugin_sdk::{Category, Manifest, Provider, Row, SongLink};
 
 use account::Kept;
 use host::{block, Host, Nori, Wire};
@@ -505,7 +505,8 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 Page::Playlist(shown(self.after(block(api.playlist_in_parts(t, raw(&id)?, part)))?))
             }
             Request::HomeFeed => {
-                let shelves = self.after(block(api.home(t)))?;
+                let country = self.host.home_country().filter(|&i| i != 0).and_then(|i| COUNTRIES.get(i as usize)).copied();
+                let shelves = self.after(block(api.home_in(t, country)))?;
                 for s in &shelves {
                     let cards = s.items.iter().filter_map(|i| if let yt::Item::Playlist(p) = i { Some(p.clone()) } else { None }).collect::<Vec<_>>();
                     self.open.keep_art(&cards);
@@ -642,7 +643,20 @@ impl<H: Host + Sync> Provider for YouTube<H> {
     }
 }
 
+const HOME_COUNTRY: &str = "home_country";
+
+// Choice indices are stored in backups. Append countries to keep earlier selections stable.
+const COUNTRIES: &[&str] = &[
+    "automatic", "DZ", "AR", "AU", "AT", "AZ", "BH", "BD", "BY", "BE", "BO", "BA", "BR", "BG", "KH", "CA", "CL", "CO", "CR", "HR", "CY",
+    "CZ", "DK", "DO", "EC", "EG", "SV", "EE", "FI", "FR", "GE", "DE", "GH", "GR", "GT", "HN", "HK", "HU", "IS", "IN", "ID", "IQ", "IE",
+    "IL", "IT", "JM", "JP", "JO", "KZ", "KE", "KW", "LA", "LV", "LB", "LY", "LI", "LT", "LU", "MY", "MT", "MX", "ME", "MA", "NP", "NL",
+    "NZ", "NI", "NG", "MK", "NO", "OM", "PK", "PA", "PG", "PY", "PE", "PH", "PL", "PT", "PR", "QA", "RO", "RU", "SA", "SN", "RS", "SG",
+    "SK", "SI", "ZA", "KR", "ES", "LK", "SE", "CH", "TW", "TZ", "TH", "TN", "TR", "UG", "UA", "AE", "GB", "US", "UY", "VE", "VN", "YE",
+    "ZW",
+];
+
 const MANIFEST: Manifest = Manifest {
+    rows: &[Row::choice(HOME_COUNTRY, COUNTRIES, 0).hint("home_country_hint")],
     search_parts: true,
     cache_mb: 1,
     net: &[

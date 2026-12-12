@@ -11,6 +11,7 @@ use account::unix_now;
 #[derive(Default)]
 struct Fake {
     answers: Mutex<Vec<yt::Response>>,
+    country: Option<u32>,
     player: Mutex<Option<Vec<u8>>>,
     asked: Mutex<Vec<yt::Request>>,
     store: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -19,6 +20,10 @@ struct Fake {
 }
 
 impl Host for Fake {
+    fn home_country(&self) -> Option<u32> {
+        self.country
+    }
+
     fn cached_player(&self) -> Option<Vec<u8>> {
         self.player.lock().unwrap().clone()
     }
@@ -206,6 +211,23 @@ fn records_are_noris_under_yt_ids() {
     assert_eq!([kind(Some("Single")), kind(Some("EP")), kind(None), kind(Some("Audiobook"))], [Some(ReleaseKind::Single), Some(ReleaseKind::Ep), None, None]);
     let d = playlist_page(yt::PlaylistPage { playlist: yt::Playlist { id: "VLp".into(), ..Default::default() }, songs: vec![yt::Song { video_id: "v".into(), duration: 7, ..Default::default() }] });
     assert_eq!((d.playlist.id.as_str(), d.playlist.song_count, d.playlist.duration), ("yt-VLp", 1, 7));
+}
+
+#[test]
+fn the_country_follows_every_home_page_and_changes_without_reopening() {
+    let pages = || [answer(200, "home", &[]), answer(200, "home_more", &[]), answer(200, "queue", &[])];
+    let mut yt = signed_in(30, (0..4).flat_map(|_| pages()).collect());
+    let japan = COUNTRIES.iter().position(|&s| s == "JP").unwrap() as u32;
+    for (choice, expected) in [(None, None), (Some(japan), Some("JP")), (Some(0), None), (Some(u32::MAX), None)] {
+        yt.host.country = choice;
+        yt.read(Request::HomeFeed).unwrap();
+        let asked = std::mem::take(&mut *yt.host.asked.lock().unwrap());
+        assert_eq!(asked.iter().filter(|r| r.url.contains("/browse")).count(), 2);
+        for r in asked {
+            let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["context"]["client"].get("gl"), expected.filter(|_| r.url.contains("/browse")).map(serde_json::Value::from).as_ref());
+        }
+    }
 }
 
 /// The visitor id YouTube gave one session goes with the next session's first request, so Home is

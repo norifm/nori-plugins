@@ -18,6 +18,13 @@ If your Google account has more than one channel, choose one in the profile's **
 Signed in, Favorites holds your liked songs, and a favorite song is a like on YouTube Music. Favorite
 albums and artists stay on this device. Playlists you make in nori are private on YouTube Music.
 
+## Recommendations on Home
+
+In the plugin's settings, choose **Recommendation country**. **Automatic** lets YouTube Music choose
+the country. If you travel, select your home country to keep getting recommendations from there.
+
+The choice applies to all YouTube Music profiles on this device. YouTube Music can still include local picks.
+
 ## Audio quality
 
 With YouTube Music Premium, nori tries higher quality Opus first, then AAC. If YouTube offers neither
