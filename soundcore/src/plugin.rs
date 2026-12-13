@@ -5,7 +5,7 @@ use std::time::Instant;
 use nori_plugin_sdk::bluetooth::{connected, Rfcomm};
 use nori_plugin_sdk::device_control::{Battery, DeviceState, Noise};
 use nori_plugin_sdk::hooks::Event;
-use nori_plugin_sdk::{log, rows};
+use nori_plugin_sdk::{log, rows, timers};
 use nori_plugin_sdk::types::Value;
 use nori_plugin_sdk::{Category, DeviceControl, DeviceFilter, Glyph, Hooks, Lifecycle, Manifest, Row, RowKind};
 
@@ -36,6 +36,8 @@ impl Link for Channel<'_> {
     }
 }
 
+const LIMIT_READY: u32 = 1;
+
 struct Buds {
     id: String,
     channel: Option<Rfcomm>,
@@ -51,8 +53,7 @@ struct Buds {
     shown: Vec<(&'static str, bool)>,
     told_info: bool,
     told_rows: bool,
-    /// When the volume limit was last written.
-    limit_written: Option<Instant>,
+    limiter: settings::Limiter,
 }
 
 impl Buds {
@@ -93,18 +94,26 @@ impl Buds {
         }
     }
 
-    /// Changes the volume limit. If they don't answer, a new channel, for the next change to use.
-    fn set_limit(&mut self, row: &str, v: V) {
-        let change = settings::change_limit(&mut Channel(self.channel.as_ref()), &mut self.buffer, &mut self.status, &mut self.limit_written, Instant::now, row, v);
-        log::write(log::Level::Info, &format!("volume limit {row} {v:?}: {change:?}"));
-        if change == LimitChange::Unanswered {
-            self.reopen();
+    fn flush_limit(&mut self) {
+        let Some((row, value)) = self.limiter.pending() else { return };
+        let Some(change) = self.limiter.flush(&mut Channel(self.channel.as_ref()), &mut self.buffer, &mut self.status, Instant::now) else { return };
+        log::write(log::Level::Info, &format!("volume limit {row} {value:?}: {change:?}"));
+        match change {
+            LimitChange::Waiting(ms) => timers::start(LIMIT_READY, ms, false, timers::When::Always),
+            LimitChange::Unanswered => { self.reopen(); }
+            _ => {}
         }
     }
 
     /// Shows in the rows what changed since last time.
     fn publish(&mut self) {
-        let now = settings::values(&self.status);
+        let mut now = settings::values(&self.status);
+        // Keep the user's choice on screen through notifications until the write is confirmed.
+        if let Some((pending, value)) = self.limiter.pending() {
+            if let Some((_, shown)) = now.iter_mut().find(|(row, _)| *row == pending) {
+                *shown = value;
+            }
+        }
         let changed: Vec<(String, Value)> =
             now.iter().filter(|e| !self.published.contains(e)).map(|(r, v)| (r.to_string(), value_of(*v))).collect();
         if !changed.is_empty() {
@@ -129,7 +138,12 @@ impl Buds {
             }
             self.told_rows = true;
         }
-        let shown = settings::shown(&self.status);
+        let mut shown = settings::shown(&self.status);
+        if self.limiter.pending() == Some(("volume_limit", V::Switch(false))) {
+            if let Some((_, visible)) = shown.iter_mut().find(|(row, _)| *row == "volume_limit_db") {
+                *visible = false;
+            }
+        }
         if shown != self.shown {
             for (row, on) in &shown {
                 rows::set_shown(row, *on, true);
@@ -175,6 +189,12 @@ impl Soundcore {
     /// Headphones came or went: those that take every setting go first, and the rows say all of theirs anew.
     fn rows_may_change_hands(&mut self) {
         self.buds.sort_by_key(|b| !b.status.model.is_some_and(|m| m.full));
+        for b in self.buds.iter_mut().skip(1) {
+            b.limiter.cancel();
+        }
+        if self.buds.first().is_none_or(|b| b.limiter.pending().is_none()) {
+            timers::stop(LIMIT_READY);
+        }
         if let Some(b) = self.buds.first_mut() {
             b.published.clear();
             b.shown.clear();
@@ -207,7 +227,7 @@ impl DeviceControl for Soundcore {
             log::write(log::Level::Warn, "the headphones did not say their state");
             return false;
         }
-        let mut buds = Buds { id: device, channel: Some(channel), service, silent: false, buffer, status, published: Vec::new(), shown: Vec::new(), told_info: false, told_rows: false, limit_written: None };
+        let mut buds = Buds { id: device, channel: Some(channel), service, silent: false, buffer, status, published: Vec::new(), shown: Vec::new(), told_info: false, told_rows: false, limiter: settings::Limiter::default() };
         if model.full || model.ldac == Some(models::Ldac::Asked) {
             buds.ask(LDAC, &[]);
         }
@@ -259,6 +279,13 @@ impl DeviceControl for Soundcore {
 
 impl Hooks for Soundcore {
     fn on(&mut self, event: Event) {
+        if matches!(event, Event::Timer(LIMIT_READY)) {
+            if let Some(b) = self.buds.first_mut() {
+                b.flush_limit();
+                b.publish();
+            }
+            return;
+        }
         let Event::Notified((device, _, bytes)) = event else { return };
         let Some(b) = self.buds(&device) else { return };
         b.buffer.extend(bytes);
@@ -292,13 +319,17 @@ impl Lifecycle for Soundcore {
             Value::Flags(x) => V::Flags(x),
             _ => return,
         };
-        if settings::is_volume_limit(&row) {
-            b.set_limit(&row, v);
-        } else if let Some(plan) = settings::plan(&b.status, &row, v) {
-            b.carry_out(plan);
+        if b.limiter.select(&row, v) {
+            // The host already saved this tap. Echoing it after a slow write can undo a newer tap.
+            b.published.retain(|(key, _)| *key != row);
+            b.published.extend(b.limiter.pending());
+            b.flush_limit();
+        } else {
+            if let Some(plan) = settings::plan(&b.status, &row, v) {
+                b.carry_out(plan);
+            }
+            b.published.clear();
         }
-        // Everything again: the row shows what the user chose until the headphones' answer replaces it.
-        b.published.clear();
         b.publish();
     }
 }

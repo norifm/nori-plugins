@@ -206,11 +206,6 @@ pub fn shown(s: &Status) -> Vec<(&'static str, bool)> {
     all
 }
 
-/// Whether `row` is one of the volume limit's.
-pub fn is_volume_limit(row: &str) -> bool {
-    row == "volume_limit" || row == "volume_limit_db"
-}
-
 /// Where the model keeps its volume limit.
 fn limit_at(s: &Status) -> Option<usize> {
     let model = s.model?;
@@ -239,9 +234,48 @@ fn limit_plan(s: &Status, mut next: Status, on: u8, db: u8) -> Option<Plan> {
 /// second, and a stream of these writes has left headphones stuck dangerously loud.
 const LIMIT_GAP: Duration = Duration::from_secs(1);
 
+/// Only the latest tap belongs to the headphones when the cooldown expires.
+#[derive(Default)]
+pub struct Limiter {
+    last_write: Option<Instant>,
+    pending: Option<(&'static str, V)>,
+}
+
+impl Limiter {
+    pub fn select(&mut self, row: &str, value: V) -> bool {
+        let key = match (row, value) {
+            ("volume_limit", V::Switch(_)) => "volume_limit",
+            ("volume_limit_db", V::Choice(i)) if (i as usize) < LIMITS.len() => "volume_limit_db",
+            _ => return false,
+        };
+        self.pending = Some((key, value));
+        true
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn pending(&self) -> Option<(&'static str, V)> {
+        self.pending
+    }
+
+    pub fn flush(&mut self, link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut Status, now: impl Fn() -> Instant) -> Option<LimitChange> {
+        let (row, value) = self.pending?;
+        let wait = self.last_write.map_or(Duration::ZERO, |at| LIMIT_GAP.saturating_sub(now().duration_since(at)));
+        if !wait.is_zero() {
+            return Some(LimitChange::Waiting(wait.as_nanos().div_ceil(1_000_000) as u32));
+        }
+        self.pending = None;
+        Some(change_limit(link, buffer, status, &mut self.last_write, now, row, value))
+    }
+}
+
 /// How a change of the volume limit went.
 #[derive(Debug, PartialEq)]
 pub enum LimitChange {
+    /// Milliseconds until the latest choice can be sent.
+    Waiting(u32),
     /// Too soon after the last write, or they already hold it: nothing was written.
     Skipped,
     /// No reliable state before or after the write. Never replay it.
@@ -1227,6 +1261,35 @@ mod tests {
         assert_eq!(tap(&mut h, &mut s, &mut last, Instant::now(), "volume_limit_db", V::Choice(2)), LimitChange::Unanswered);
         assert_eq!(limit_of(&s), Some((1, 80)));
         assert_eq!(h.limit_writes, [vec![1, 85]]);
+    }
+
+    #[test]
+    fn rapid_choices_keep_the_latest_until_the_original_deadline() {
+        let (mut h, mut s, mut limit, t) = (Headset::holding(1, 80), status(), Limiter::default(), Instant::now());
+        let mut buffer = Vec::new();
+        let mut flush = |limit: &mut Limiter, ms| limit.flush(&mut h, &mut buffer, &mut s, || t + Duration::from_millis(ms));
+        assert!(limit.select("volume_limit_db", V::Choice(2)));
+        assert_eq!(flush(&mut limit, 0), Some(LimitChange::Taken));
+        for (ms, choice) in [(100, 3), (450, 4), (990, 1)] {
+            assert!(limit.select("volume_limit_db", V::Choice(choice)));
+            assert_eq!(flush(&mut limit, ms), Some(LimitChange::Waiting(1000 - ms as u32)));
+            assert_eq!(limit.pending(), Some(("volume_limit_db", V::Choice(choice))));
+        }
+        assert_eq!(flush(&mut limit, 1000), Some(LimitChange::Taken));
+        assert_eq!(limit.pending(), None);
+        assert_eq!(flush(&mut limit, 1001), None);
+        assert_eq!(h.limit_writes, [vec![1, 85], vec![1, 80]]);
+    }
+
+    #[test]
+    fn a_pending_choice_is_dropped_on_handoff_or_if_the_limiter_was_turned_off() {
+        let (mut h, mut s, mut limit) = (Headset::holding(0, 80), status(), Limiter::default());
+        limit.select("volume_limit_db", V::Choice(2));
+        limit.cancel();
+        assert_eq!(limit.flush(&mut h, &mut Vec::new(), &mut s, Instant::now), None);
+        limit.select("volume_limit_db", V::Choice(3));
+        assert_eq!(limit.flush(&mut h, &mut Vec::new(), &mut s, Instant::now), Some(LimitChange::Skipped));
+        assert!(h.limit_writes.is_empty());
     }
 
     #[test]
