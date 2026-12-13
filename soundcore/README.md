@@ -16,6 +16,12 @@ things may happen.
 - The headphones' page holds **Noise control** and the **Touch controls**, **Sound** and **Device**
   pages.
 
+## Before reconnecting Liberty 4 NC
+
+Update the Soundcore plugin on every device that connects to your earbuds. Earlier versions could
+make one earbud extremely loud. Keep both earbuds out while reconnecting and changing the volume
+limit. If the sound is loud or distorted, stop playback and keep the earbuds out.
+
 ## Good to know
 
 - The headphones talk to one app at a time. Close the Soundcore app on this device, and on any other
