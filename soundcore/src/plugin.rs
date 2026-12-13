@@ -120,7 +120,6 @@ impl Buds {
             };
             for row in ROWS.iter().filter(|r| r.id != "firmware" && r.id != "serial") {
                 let shown = match row.kind {
-                    RowKind::Note if row.id == "limit_warning" => model.is_some_and(|m| m.full || m.limit_at.is_some()),
                     RowKind::Section => true,
                     // A page shows while a setting on it does; the about rows always do.
                     RowKind::Page => row.id == "device" || ROWS.iter().any(|r| r.page == Some(row.id) && has_row(r)),
@@ -362,7 +361,6 @@ const ROWS: &[Row] = &[
     Row::switch("gaming_mode", false).on("sound"),
     Row::switch("surround", false).on("sound"),
     Row::switch("sound_leak", false).on("sound"),
-    Row::new("limit_warning", RowKind::Note).on("sound"),
     Row::switch("volume_limit", false).on("sound"),
     Row::segments("volume_limit_db", &["db_75", "db_80", "db_85", "db_90", "db_95", "db_100"], 1).on("sound"),
     Row::switch("auto_pause", false).on("device"),
