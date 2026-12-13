@@ -259,6 +259,13 @@
       "id": "fm.nori.sony",
       "versions": [
         {
+          "version": "0.3.0",
+          "api": 10,
+          "released": "2026-12-13",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/sony-0.3.0/sony-0.3.0.noriplugin",
+          "sha256": "f17ee0103d8c0069556e42c6e025cb2807c1451d68319cffd1ecdebd2fd5bf59"
+        },
+        {
           "version": "0.2.1",
           "api": 7,
           "released": "2026-11-22",
@@ -282,7 +289,7 @@
       ],
       "name": "Sony",
       "about": "Battery, noise control and settings for Sony headphones.",
-      "source": "https://github.com/norifm/nori-plugins/tree/sony-0.2.1/sony",
+      "source": "https://github.com/norifm/nori-plugins/tree/sony-0.3.0/sony",
       "points": [
         "lifecycle",
         "hooks",
