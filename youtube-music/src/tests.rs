@@ -579,6 +579,7 @@ fn the_sign_in_page_is_googles_and_done_on_youtube_music() {
 fn the_session_is_rotated_before_it_goes_stale() {
     let mut yt = signed_in(601, vec![answer(200, "", &["__Secure-1PSIDTS=ts2; Domain=.youtube.com; Secure"]), answer(200, "library_albums", &[])]);
     let Page::Albums(v) = yt.read(Request::Albums((AlbumSort::Alphabetical, 60, 0))).unwrap() else { panic!() };
+    assert!(v.iter().all(|a| a.starred));
     assert_eq!(v.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["yt-MPREb_K8qWMWVqXGi", "yt-MPREb_NP5KiWDRCjf"]);
     assert_eq!(urls(&yt), [ROTATE, BROWSE]);
     assert!(header(&yt, 1, "Cookie").unwrap().contains("__Secure-1PSIDTS=ts2"));
@@ -721,10 +722,10 @@ fn an_ended_session_reminds_until_quieted() {
 /// cookies it is given.
 #[test]
 fn an_ended_session_that_still_works_comes_back() {
-    let mut yt = ended(vec![answer(200, "account_menu", &["SIDCC=cc2"]), answer(200, "playlist", &[])]);
+    let mut yt = ended(vec![answer(200, "account_menu", &["SIDCC=cc2"]), answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[])]);
     let Page::Found(v) = yt.read(Request::Starred).unwrap() else { panic!() };
     assert_eq!(v.songs.len(), 3);
-    assert_eq!(urls(&yt), [ACCOUNT_MENU, BROWSE]);
+    assert_eq!(urls(&yt), [ACCOUNT_MENU, BROWSE, BROWSE, BROWSE]);
     same((yt.account_state(), yt.rules(profile("yt"), false)), (AccountState::SignedIn, Some(rules(true))));
     assert!(stored(&yt).unwrap().cookies.contains("SIDCC=cc2"));
 }
@@ -748,14 +749,38 @@ fn refused_twice_the_session_ends() {
     assert_eq!(yt.account_state(), AccountState::Ended);
 }
 
-/// Signed in, a song's favorite is the account's like; an album's has nowhere to go.
+/// Song likes still target individual videos.
 #[test]
-fn favorites_are_likes() {
+fn song_favorites_are_likes() {
     let mut yt = signed_in(30, vec![answer(200, "", &[]), answer(200, "", &[])]);
     yt.write(Change::Star((StarKind::Song, "yt-v1".into(), true))).unwrap();
     yt.write(Change::Star((StarKind::Song, "yt-v1".into(), false))).unwrap();
     assert_eq!(urls(&yt), ["https://music.youtube.com/youtubei/v1/like/like", "https://music.youtube.com/youtubei/v1/like/removelike"]);
-    assert!(yt.write(Change::Star((StarKind::Album, "yt-MPREb_x".into(), true))).is_err(), "albums are not liked");
+}
+
+#[test]
+fn artist_favorites_subscribe_and_unsubscribe() {
+    let mut yt = signed_in(30, vec![answer(200, "artist_channel", &[]), answer(200, "", &[]), answer(200, "artist_channel", &[]), answer(200, "", &[])]);
+    for on in [true, false] {
+        yt.write(Change::Star((StarKind::Artist, "yt-UCtopic".into(), on))).unwrap();
+    }
+    assert_eq!(urls(&yt), [BROWSE, "https://music.youtube.com/youtubei/v1/subscription/subscribe", BROWSE, "https://music.youtube.com/youtubei/v1/subscription/unsubscribe"]);
+}
+
+#[test]
+fn album_favorites_save_and_remove_the_release() {
+    let mut yt = signed_in(30, vec![answer(200, "album", &[]), answer(200, "", &[]), answer(200, "album_videos", &[]), answer(200, "", &[])]);
+    for on in [true, false] {
+        yt.write(Change::Star((StarKind::Album, "yt-MPREb_x".into(), on))).unwrap();
+    }
+    assert_eq!(urls(&yt), [BROWSE, "https://music.youtube.com/youtubei/v1/like/like", BROWSE, "https://music.youtube.com/youtubei/v1/like/removelike"]);
+}
+
+#[test]
+fn a_missing_album_target_or_refused_subscription_is_not_a_local_favorite() {
+    let mut yt = signed_in(30, vec![answer(200, "", &[]), answer(403, "", &[])]);
+    assert!(matches!(yt.write(Change::Star((StarKind::Album, "yt-MPREb_x".into(), true))), Err(Error { kind: ErrorKind::Parse, .. })));
+    assert!(matches!(yt.write(Change::Star((StarKind::Artist, "yt-UCtopic".into(), true))), Err(Error { kind: ErrorKind::Unauthorized, .. })));
     assert_eq!(asked(&yt), 2);
 }
 
@@ -770,13 +795,19 @@ fn a_play_goes_into_the_history() {
     assert_eq!(urls(&yt), ["https://music.youtube.com/youtubei/v1/player", "https://s.youtube.com/api/stats/playback"]);
 }
 
-/// The favorites are the account's liked songs, marked so; the feed's shelves keep their kinds.
 #[test]
-fn liked_songs_are_the_favorites_and_the_feed_its_shelves() {
-    let mut yt = signed_in(30, vec![answer(200, "playlist", &[])]);
+fn favorites_include_likes_saved_albums_and_subscriptions() {
+    let mut yt = signed_in(30, vec![answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[])]);
     let Page::Found(v) = yt.read(Request::Starred).unwrap() else { panic!() };
     assert_eq!(v.songs.len(), 3);
     assert!(v.songs.iter().all(|s| s.starred && s.id.starts_with("yt-")));
+    assert_eq!((v.albums.len(), v.artists.len()), (2, 2));
+    assert!(v.albums.iter().all(|a| a.starred && a.id.starts_with("yt-MPREb_")));
+    assert!(v.artists.iter().all(|a| a.starred && a.id.starts_with("yt-UC")));
+}
+
+#[test]
+fn feed_shelves_keep_their_kinds() {
     let mut yt = youtube(vec![answer(200, "home", &[]), answer(200, "home_more", &[])]);
     let Page::Feed(v) = yt.read(Request::HomeFeed).unwrap() else { panic!() };
     assert_eq!((v[0].title.as_str(), v[0].songs.len()), ("Quick picks", 3));
@@ -792,6 +823,7 @@ fn liked_songs_are_the_favorites_and_the_feed_its_shelves() {
 fn the_library_lists_its_artists_and_songs() {
     let mut yt = signed_in(30, vec![answer(200, "library_artists", &[]), answer(200, "library_songs", &[])]);
     let Page::Artists(a) = yt.read(Request::Artists).unwrap() else { panic!("artists") };
+    assert!(a.iter().all(|a| a.starred));
     assert_eq!(a.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect::<Vec<_>>(), [("yt-UCRr1xG_2WIDs18a6cIiCxeA", "Daft Punk"), ("yt-UClYV6hHlupm_S_ObS1W-DYw", "The Weeknd")]);
     let Page::Songs(s) = yt.read(Request::Songs((2, 0))).unwrap() else { panic!("songs") };
     assert_eq!(s.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["yt-khnokW3Mw24", "yt-Rgrt_8mXrK8"], "as many as asked");

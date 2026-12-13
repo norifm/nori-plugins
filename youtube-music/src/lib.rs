@@ -1,5 +1,5 @@
 //! YouTube Music as a nori provider: innertube-music's answers as nori's records under `yt-` ids, its
-//! reads as pages, its likes as favorites, its songs' stream URLs. Best effort and server-less; signed
+//! reads as pages, its library favorites, its songs' stream URLs. Best effort and server-less; signed
 //! in or not (account.rs).
 //!
 //! Live videos are left out: nori plays one as an endless body made a piece at a time, which a
@@ -173,9 +173,18 @@ fn found(r: yt::SearchResults, songs_asked: u32, albums: u32, artists: u32) -> F
     }
 }
 
+fn saved_albums(albums: Vec<yt::Album>) -> Vec<Album> {
+    albums.into_iter().map(|a| Album { starred: true, ..album(a) }).collect()
+}
+
+fn subscriptions(artists: Vec<yt::Artist>) -> Vec<Artist> {
+    artists.into_iter().map(|a| Artist { starred: true, ..artist(a) }).collect()
+}
+
 fn album_page(p: yt::AlbumPage) -> AlbumPage {
     let songs = songs(p.songs);
     let mut a = album(p.album);
+    a.starred = p.saved;
     a.song_count = songs.len() as u32;
     a.duration = songs.iter().map(|s| s.duration).sum();
     AlbumPage { album: a, songs }
@@ -190,6 +199,7 @@ fn artist_page(p: yt::ArtistPage) -> (ArtistPage, ArtistAbout) {
     };
     let albums: Vec<Album> = p.albums.into_iter().map(album).collect();
     let mut a = artist(p.artist);
+    a.starred = p.subscribed;
     a.album_count = Some(albums.len() as u32);
     (ArtistPage { artist: a, albums, top_songs: songs(p.top_songs) }, about)
 }
@@ -468,7 +478,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
     }
 
     /// Signed in, the library's reads are the account's: its saved albums, the artists it subscribes to
-    /// and the songs in its library (one page each), its playlists and its liked songs as the favorites.
+    /// and the songs and playlists in its library. Favorites includes liked songs, saved albums and subscriptions.
     /// Reads it has nothing for are the empty page.
     fn read(&mut self, request: Request) -> Result<Page, Error> {
         self.fresh()?;
@@ -520,21 +530,20 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 let lists = self.open.written.lists(lists, Instant::now());
                 Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(|p| playlist(p, &[])).collect())
             }
-            Request::Albums((_, _, 0)) if signed_in => Page::Albums(self.after(block(api.library_albums(t)))?.into_iter().map(album).collect()),
-            Request::Artists if signed_in => Page::Artists(self.after(block(api.library_artists(t)))?.into_iter().map(artist).collect()),
+            Request::Albums((_, _, 0)) if signed_in => Page::Albums(saved_albums(self.after(block(api.library_albums(t)))?)),
+            Request::Artists if signed_in => Page::Artists(subscriptions(self.after(block(api.library_artists(t)))?)),
             Request::Songs((count, 0)) if signed_in => Page::Songs(songs(self.after(block(api.library_songs(t)))?).into_iter().take(count as usize).collect()),
             Request::Starred if signed_in => {
-                let liked = songs(self.after(block(api.liked_songs(t)))?).into_iter().map(|s| Song { starred: true, ..s }).collect();
-                Page::Found(Found { songs: liked, albums: Vec::new(), artists: Vec::new(), playlists: Vec::new() })
+                let favorites = self.after(block(api.favorites(t)))?;
+                let liked = songs(favorites.songs).into_iter().map(|s| Song { starred: true, ..s }).collect();
+                Page::Found(Found { songs: liked, albums: saved_albums(favorites.albums), artists: subscriptions(favorites.artists), playlists: Vec::new() })
             }
             _ => Page::None,
         })
     }
 
-    /// A song's favorite is the account's like, a song heard goes into the account's history, which
-    /// YouTube's recommendations learn from ("now playing" has nowhere to go there), and playlists are
-    /// the account's own: made private, added to, a song taken out, named, deleted. Nothing else has
-    /// anywhere to go (an album's or an artist's favorite: nori keeps those on the device).
+    /// Signed-in favorites change song likes, saved albums and artist subscriptions.
+    /// Only completed plays go into history. New playlists are private.
     fn write(&mut self, change: Change) -> Result<(), Error> {
         if !self.signed_in() {
             return Err(nowhere());
@@ -543,9 +552,14 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             self.open.forget_pages();
         }
         match change {
-            Change::Star((StarKind::Song, id, on)) => {
+            Change::Star((kind, id, on)) => {
                 self.fresh()?;
-                let r = block(self.open.api.like(&Wire(&self.host), raw(&id)?, on));
+                let (api, wire, id) = (&self.open.api, &Wire(&self.host), raw(&id)?);
+                let r = match kind {
+                    StarKind::Song => block(api.like(wire, id, on)),
+                    StarKind::Artist => block(api.subscribe(wire, id, on)),
+                    StarKind::Album => block(api.save_album(wire, id, on)),
+                };
                 self.after(r)
             }
             Change::Scrobble((id, true, _)) => {
@@ -592,7 +606,6 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 self.open.written.keep(Edit::Gone(raw(&id)?.to_string()), Instant::now());
                 Ok(())
             }
-            _ => Err(nowhere()),
         }
     }
 

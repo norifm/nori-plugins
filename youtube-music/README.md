@@ -15,8 +15,12 @@ YouTube Music.
 
 If your Google account has more than one channel, choose one in the profile's **Channel**.
 
-Signed in, Favorites holds your liked songs, and a favorite song is a like on YouTube Music. Favorite
-albums and artists stay on this device. Playlists you make in nori are private on YouTube Music.
+When you’re signed in, marking a favorite likes a song, saves an album to your library, or subscribes
+you to an artist on YouTube Music. Removing the favorite undoes that action, including unsubscribing
+from the artist. Favorites you saved only on this device stay here. To add one to YouTube Music,
+remove the local favorite and mark it again while signed in.
+
+Playlists you make in nori are private on YouTube Music.
 
 ## Recommendations on Home
 
