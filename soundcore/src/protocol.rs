@@ -151,14 +151,15 @@ impl Status {
         Some(status)
     }
 
-    /// Takes in what a packet the headphones sent says.
-    pub fn apply(&mut self, packet: &Packet) {
-        let Some(model) = self.model else { return };
+    /// A malformed state reply cannot confirm a request against the previous state.
+    pub fn apply(&mut self, packet: &Packet) -> bool {
         if packet.command == REQUEST_STATE {
-            if let Some(status) = Status::from_state(model, &packet.body) {
-                *self = Status { ldac: self.ldac, ..status };
-            }
-        } else if packet.command == SOUND_MODES {
+            let Some(status) = self.model.and_then(|m| Status::from_state(m, &packet.body)) else { return false };
+            *self = Status { ldac: self.ldac, ..status };
+            return true;
+        }
+        let Some(model) = self.model else { return true };
+        if packet.command == SOUND_MODES {
             if model.sound.is_some_and(|s| s.len == packet.body.len()) {
                 self.modes = Some(packet.body.clone());
             }
@@ -176,6 +177,7 @@ impl Status {
                 _ => {}
             }
         }
+        true
     }
 
     pub fn ambient(&self) -> Option<Ambient> {
@@ -229,8 +231,8 @@ pub fn request_tries(link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut St
             buffer.extend(bytes);
             let mut answered = false;
             for p in take_packets(buffer) {
-                status.apply(&p);
-                answered |= p.command == command;
+                let accepted = status.apply(&p);
+                answered |= accepted && p.command == command;
             }
             if answered {
                 return true;
@@ -362,6 +364,15 @@ pub(crate) mod tests {
             let got = request(&mut link, &mut Vec::new(), &mut Status::default(), SET_SOUND_MODES, &[]);
             assert_eq!((got, link.writes), (answered, writes));
         }
+    }
+
+    #[test]
+    fn a_short_state_reply_does_not_confirm_the_cached_state() {
+        let mut status = Status::from_state(&crate::models::LIBERTY_4_NC, &state([0, 1], [3, 5], 3, 0)).unwrap();
+        let old = status.clone();
+        let mut link = Fake { replies: vec![Some(inbound(REQUEST_STATE, &[]))].into(), ..Fake::default() };
+        assert!(!request(&mut link, &mut Vec::new(), &mut status, REQUEST_STATE, &[]));
+        assert_eq!(status, old);
     }
 
     #[test]

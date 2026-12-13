@@ -225,7 +225,8 @@ pub fn limit_of(s: &Status) -> Option<(u8, u8)> {
 
 /// The one packet that sets the volume limit, only with values the headphones are known to take.
 fn limit_plan(s: &Status, mut next: Status, on: u8, db: u8) -> Option<Plan> {
-    if limit_of(s)? == (on, db) || on > 1 || !LIMITS.contains(&db) {
+    let (current, level) = limit_of(s)?;
+    if current > 1 || !LIMITS.contains(&level) || (current, level) == (on, db) || on > 1 || !LIMITS.contains(&db) {
         return None;
     }
     let at = limit_at(s)?;
@@ -243,7 +244,7 @@ const LIMIT_GAP: Duration = Duration::from_secs(1);
 pub enum LimitChange {
     /// Too soon after the last write, or they already hold it: nothing was written.
     Skipped,
-    /// They didn't answer, so nothing was written.
+    /// No reliable state before or after the write. Never replay it.
     Unanswered,
     Taken,
     NotTaken,
@@ -251,8 +252,8 @@ pub enum LimitChange {
 
 /// Writes the volume limit once, to headphones that have just said what they hold and from that answer,
 /// then reads back what they hold, which is what the rows show.
-pub fn change_limit(link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut Status, last_write: &mut Option<Instant>, now: Instant, row: &str, v: V) -> LimitChange {
-    if last_write.is_some_and(|at| now.duration_since(at) < LIMIT_GAP) {
+pub fn change_limit(link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut Status, last_write: &mut Option<Instant>, now: impl Fn() -> Instant, row: &str, v: V) -> LimitChange {
+    if last_write.is_some_and(|at| now().duration_since(at) < LIMIT_GAP) {
         return LimitChange::Skipped;
     }
     if !request(link, buffer, status, REQUEST_STATE, &[]) {
@@ -260,11 +261,13 @@ pub fn change_limit(link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut Sta
     }
     let Some(plan) = plan(status, row, v) else { return LimitChange::Skipped };
     let wanted = limit_of(&plan.next);
-    *last_write = Some(now);
-    if plan.requests.iter().all(|(command, body)| request_tries(link, buffer, status, *command, body, 1)) {
-        status.state = plan.next.state;
+    let [(command, body)] = plan.requests.as_slice() else { return LimitChange::Skipped };
+    // A slow state query must not use up the cooldown. Even a lost ACK can mean a write.
+    request_tries(link, buffer, status, *command, body, 1);
+    *last_write = Some(now());
+    if !request(link, buffer, status, REQUEST_STATE, &[]) || limit_of(status).is_none() {
+        return LimitChange::Unanswered;
     }
-    request(link, buffer, status, REQUEST_STATE, &[]);
     if limit_of(status) == wanted { LimitChange::Taken } else { LimitChange::NotTaken }
 }
 
@@ -309,11 +312,6 @@ fn mode_steps(from: [u8; MODES_LEN], to: [u8; MODES_LEN], field: usize) -> Vec<[
 
 /// A band's dB through the headphones' dynamic range compensation.
 fn compensated(bytes: &[u8]) -> [u8; BANDS] {
-    if bytes[0] == ABSENT {
-        let mut out = [ABSENT; BANDS];
-        out[BANDS - 1] = 0;
-        return out;
-    }
     const S: f64 = 0.85;
     const L: f64 = 0.95;
     const COEFFICIENTS: [[f64; 8]; 8] = [
@@ -360,8 +358,14 @@ fn equalizer_body(state: &[u8]) -> Option<Vec<u8>> {
     body.extend(&state[HEAR_TIME_AT..HEAR_KIND_AT]);
     body.push(state[HEAR_KIND_AT]);
     body.extend(&state[HEAR_CUSTOM_AT..HEAR_GENRE_AT]);
-    body.extend(compensated(&state[LEFT_AT..LEFT_AT + BANDS]));
-    body.extend(compensated(&state[RIGHT_AT..RIGHT_AT + BANDS]));
+    // A3947 can store one curve for both ears. In the effective curves 0xff plays at
+    // maximum gain (https://github.com/maniacx/BudsLink/pull/130). Keep it only in storage.
+    let left = &state[LEFT_AT..LEFT_AT + BANDS];
+    let right = &state[RIGHT_AT..RIGHT_AT + BANDS];
+    let shared = [left, right].into_iter().find(|curve| curve[0] != ABSENT)?;
+    for curve in [left, right] {
+        body.extend(compensated(if curve[0] == ABSENT { shared } else { curve }));
+    }
     body.push(0);
     Some(body)
 }
@@ -393,7 +397,9 @@ pub fn flat_plan(s: &Status) -> Option<Plan> {
     if !plausible(s) {
         return None;
     }
-    let flat = |at: usize| s.state[at] == ABSENT || s.state[at..at + BANDS].iter().all(|b| *b == ZERO as u8);
+    // A previous plugin may have written a flat preset with a bad effective curve.
+    // The state omits the effective curves, so reapply a shared preset on connection.
+    let flat = |at: usize| s.state[at..at + BANDS].iter().all(|b| *b == ZERO as u8);
     let custom = s.state[PRESET_AT..PRESET_AT + 2] == CUSTOM.to_le_bytes();
     if custom && s.state[HEAR_ON_AT] == 0 && flat(LEFT_AT) && flat(RIGHT_AT) {
         return None;
@@ -473,6 +479,14 @@ const CUSTOM_PRESET: [u8; 2] = [0xfe, 0xfe];
 
 /// All 0 dB for a model with a table: bands a bud that's away doesn't have stay as they are.
 fn flat_plan_of(s: &Status, eq: Eq) -> Option<Plan> {
+    // No source for an effective curve when every stored channel is missing.
+    if !matches!(eq.special, Some(Special::Indexed { .. } | Special::PresetOnly { .. })) {
+        let start = eq.at + 2;
+        let stored = s.state.get(start..start + eq.channels * eq.bands)?;
+        if stored.chunks_exact(eq.bands).all(|c| c[0] == ABSENT) {
+            return None;
+        }
+    }
     if let Some(special) = eq.special {
         return special_flat_plan(s, eq, special);
     }
@@ -496,7 +510,7 @@ fn flat_plan_of(s: &Status, eq: Eq) -> Option<Plan> {
     }
     let mut body = next.state[eq.at..bands_at + all].to_vec();
     if eq.drc {
-        body.extend_from_within(2..);
+        body.extend(std::iter::repeat_n(ZERO as u8, all));
     }
     one(if eq.drc { [0x02, 0x83] } else { [0x02, 0x81] }, body, next)
 }
@@ -524,6 +538,9 @@ fn special_flat_plan(s: &Status, eq: Eq, special: Special) -> Option<Plan> {
             }
             let bands = next.state.get(eq.at + 2..eq.at + 2 + eq.bands)?.to_vec();
             let mut body = CUSTOM_PRESET.to_vec();
+            if bands[0] == ABSENT {
+                return None;
+            }
             body.extend(&bands);
             body.extend(&bands);
             one(command, body, next)
@@ -534,6 +551,9 @@ fn special_flat_plan(s: &Status, eq: Eq, special: Special) -> Option<Plan> {
             }
             let bands = next.state.get(eq.at + 2..eq.at + 2 + eq.bands)?.to_vec();
             let mut body = CUSTOM_PRESET.to_vec();
+            if bands[0] == ABSENT {
+                return None;
+            }
             body.extend(&bands);
             body.extend(&bands);
             one([0x02, 0x83], body, next)
@@ -619,13 +639,15 @@ fn profile_body(state: &[u8], eq: Eq, p: Profile) -> Option<Vec<u8>> {
     body.extend(state.get(time..kind)?);
     body.push(*state.get(kind)?);
     body.extend(curve_bytes(&custom_bytes, p.bands, p.absent_ends_zero));
+    // The stored curve may contain absent channels. Every effective band is flat.
+    let effective = std::iter::repeat_n(ZERO as u8, curve.len());
     match p.tail {
         Tail::DynamicRange | Tail::Equalizer => {
-            body.extend(&curve);
+            body.extend(effective);
             body.push(0);
         }
         Tail::Interleaved => {
-            body.extend(curve.iter().flat_map(|b| [*b, 0]));
+            body.extend(effective.flat_map(|b| [b, 0]));
             body.extend([0, 0]);
         }
     }
@@ -677,7 +699,7 @@ fn hear_body(state: &[u8], eq: Eq, hear: Hear) -> Option<([u8; 2], Vec<u8>)> {
     } else {
         body.extend(vec![ABSENT; hear_bands]);
     }
-    body.extend(eq_bytes);
+    body.extend(std::iter::repeat_n(ZERO as u8, bands));
     Some((if known { [0x03, 0x87] } else { [0x03, 0x86] }, body))
 }
 
@@ -868,8 +890,8 @@ fn plan_of(s: &Status, model: &Model, row: &str, v: V) -> Option<Plan> {
             limit_plan(s, next, on as u8, db)
         }
         ("volume_limit_db", V::Choice(i)) => {
-            let (on, _) = limit_of(s)?;
-            limit_plan(s, next, on, *LIMITS.get(i as usize)?)
+            let (1, _) = limit_of(s)? else { return None };
+            limit_plan(s, next, 1, *LIMITS.get(i as usize)?)
         }
         ("power_off", V::Switch(on)) => {
             let (at, _) = power?;
@@ -931,8 +953,8 @@ pub fn plan(s: &Status, row: &str, v: V) -> Option<Plan> {
             limit_plan(s, next, on as u8, db)
         }
         ("volume_limit_db", V::Choice(i)) => {
-            let (on, _) = limit_of(s)?;
-            limit_plan(s, next, on, *LIMITS.get(i as usize)?)
+            let (1, _) = limit_of(s)? else { return None };
+            limit_plan(s, next, 1, *LIMITS.get(i as usize)?)
         }
         ("power_off", V::Switch(on)) => {
             *next.state.get_mut(POWER_OFF_AT)? = on as u8;
@@ -1112,6 +1134,7 @@ mod tests {
         state: Vec<u8>,
         takes: bool,
         answers: bool,
+        lose_readback: bool,
         limit_writes: Vec<Vec<u8>>,
         waiting: VecDeque<Vec<u8>>,
     }
@@ -1121,7 +1144,7 @@ mod tests {
             let mut state = status().state;
             state[LIMIT_AT] = on;
             state[LIMIT_AT + 1] = db;
-            Headset { state, takes: true, answers: true, limit_writes: Vec::new(), waiting: VecDeque::new() }
+            Headset { state, takes: true, answers: true, lose_readback: false, limit_writes: Vec::new(), waiting: VecDeque::new() }
         }
     }
 
@@ -1138,6 +1161,7 @@ mod tests {
                     self.state[LIMIT_AT..LIMIT_AT + 2].copy_from_slice(&body);
                 }
                 self.limit_writes.push(body);
+                self.answers = !self.lose_readback;
                 self.waiting.push_back(inbound([0x20, 0x82], &[]));
             }
             true
@@ -1149,7 +1173,7 @@ mod tests {
     }
 
     fn tap(headset: &mut Headset, s: &mut Status, last: &mut Option<Instant>, now: Instant, row: &str, v: V) -> LimitChange {
-        change_limit(headset, &mut Vec::new(), s, last, now, row, v)
+        change_limit(headset, &mut Vec::new(), s, last, || now, row, v)
     }
 
     #[test]
@@ -1196,6 +1220,34 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_without_readback_never_confirms_a_limit() {
+        let (mut h, mut s, mut last) = (Headset::holding(1, 80), status(), None);
+        h.takes = false;
+        h.lose_readback = true;
+        assert_eq!(tap(&mut h, &mut s, &mut last, Instant::now(), "volume_limit_db", V::Choice(2)), LimitChange::Unanswered);
+        assert_eq!(limit_of(&s), Some((1, 80)));
+        assert_eq!(h.limit_writes, [vec![1, 85]]);
+    }
+
+    #[test]
+    fn a_slow_query_cannot_use_up_the_gap_between_limit_writes() {
+        let (mut h, mut s, t) = (Headset::holding(1, 80), status(), Instant::now());
+        let mut last = Some(t);
+        let clock = std::cell::Cell::new(t + LIMIT_GAP);
+        let now = || clock.replace(t + LIMIT_GAP * 3);
+        assert_eq!(change_limit(&mut h, &mut Vec::new(), &mut s, &mut last, now, "volume_limit_db", V::Choice(2)), LimitChange::Taken);
+        assert_eq!(tap(&mut h, &mut s, &mut last, clock.get(), "volume_limit_db", V::Choice(3)), LimitChange::Skipped);
+        assert_eq!(h.limit_writes, [vec![1, 85]]);
+    }
+
+    #[test]
+    fn a_stale_threshold_choice_cannot_write_while_the_limiter_is_off() {
+        let mut h = Headset::holding(0, 80);
+        assert_eq!(tap(&mut h, &mut status(), &mut None, Instant::now(), "volume_limit_db", V::Choice(2)), LimitChange::Skipped);
+        assert!(h.limit_writes.is_empty());
+    }
+
+    #[test]
     fn the_volume_limit_sends_nothing_when_unchanged_or_unknown() {
         let s = status();
         assert_eq!(plan(&s, "volume_limit_db", V::Choice(1)), None, "already 80 dB");
@@ -1236,10 +1288,33 @@ mod tests {
     }
 
     #[test]
-    fn flat_leaves_a_missing_bud_alone() {
+    fn a_single_stored_curve_drives_both_buds_even_after_an_older_flat_write() {
+        // Liberty 4 NC 08.61, BudsLink #130. The headphones only report the stored curves.
+        let flat = [120, 120, 120, 120, 120, 120, 120, 120, 120, 0];
+        for missing in [RIGHT_AT, LEFT_AT] {
+            let mut s = status();
+            s.state[147] = 1;
+            s.state[LIMIT_AT] = 0;
+            s.state[missing..missing + BANDS].fill(ABSENT);
+            for _ in 0..2 {
+                let p = flat_plan(&s).unwrap();
+                let (command, body) = &p.requests[0];
+                assert_eq!(*command, [0x03, 0x87]);
+                assert_eq!(body.len(), 93);
+                let stored = 4 + missing - LEFT_AT;
+                assert_eq!(body[stored..stored + BANDS], [ABSENT; BANDS]);
+                assert_eq!(body[72..82], flat);
+                assert_eq!(body[82..92], flat);
+                s = Status::from_state(s.model.unwrap(), &p.next.state).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn no_equalizer_write_without_a_source_curve() {
         let mut s = status();
-        s.state[RIGHT_AT..RIGHT_AT + BANDS].fill(ABSENT);
-        assert_eq!(flat_plan(&s).unwrap().next.state[RIGHT_AT], ABSENT);
+        s.state[LEFT_AT..RIGHT_AT + BANDS].fill(ABSENT);
+        assert!(flat_plan(&s).is_none());
     }
 
     #[test]
@@ -1473,6 +1548,29 @@ mod tests {
         assert_eq!(body[26], 0, "the profile is off");
         assert_eq!(body[27..47], [9; 20]);
         assert_eq!(&body[72..76], &[120, 0, 120, 0], "what plays is the flat curve");
+    }
+
+    #[test]
+    fn missing_channels_never_reach_the_effective_flat_curve() {
+        for (id, length, interleaved, padding) in [
+            ("A3955", 153, false, 1),
+            ("A3954", 165, true, 2),
+            ("A3951", 84, false, 0),
+            ("A3931", 44, false, 0),
+        ] {
+            let mut s = flat_of(id, length);
+            let eq = s.model.unwrap().eq.unwrap();
+            let start = eq.at + 2;
+            let end = start + eq.channels * eq.bands;
+            s.state[start + eq.bands..end].fill(ABSENT);
+            let p = flat_plan(&s).unwrap();
+            let body = &p.requests[0].1;
+            let expected = if interleaved { vec![120, 0] } else { vec![120] }.repeat(end - start);
+            let tail = body.len() - padding;
+            assert_eq!(body[tail - expected.len()..tail], expected, "{id}");
+            s.state[start..end].fill(ABSENT);
+            assert!(flat_plan(&s).is_none(), "{id}");
+        }
     }
 
     #[test]

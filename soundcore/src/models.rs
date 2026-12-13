@@ -452,7 +452,12 @@ mod tests {
             values(&s);
             if let Some(p) = flat_plan(&s) {
                 let blind = matches!(model.eq.and_then(|e| e.special), Some(Special::PresetOnly { .. }));
-                assert!(blind || flat_plan(&p.next).is_none(), "{}", model.id);
+                if model.full {
+                    // The single stored curve in the A3947 sample cannot confirm either effective curve.
+                    assert_eq!(flat_plan(&p.next).unwrap().requests, p.requests);
+                } else {
+                    assert!(blind || flat_plan(&p.next).is_none(), "{}", model.id);
+                }
             }
             for row in rows_of(model) {
                 for v in [V::Switch(true), V::Switch(false), V::Choice(0), V::Choice(3), V::Flags(1), V::Flags(7)] {
@@ -463,7 +468,7 @@ mod tests {
     }
 
     /// Every model writes something real for every setting it lists and for its equalizer, from a state
-    /// where each setting is at its first value.
+    /// where the dependent settings are available.
     #[test]
     fn every_model_writes_every_setting_it_lists() {
         use crate::settings::{flat_plan, plan, rows_of, V};
@@ -478,6 +483,7 @@ mod tests {
                 state[at] = 0xf;
             }
             if let Some(at) = model.limit_at {
+                state[at] = 1; // The threshold is editable only with the limiter on.
                 state[at + 1] = 80;
             }
             let mut modes = model.sound.map(|s| vec![0; s.len]);
