@@ -234,11 +234,17 @@ fn limit_plan(s: &Status, mut next: Status, on: u8, db: u8) -> Option<Plan> {
 /// second, and a stream of these writes has left headphones stuck dangerously loud.
 const LIMIT_GAP: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy)]
+enum PendingLimit {
+    Write(&'static str, V),
+    Verify(&'static str, V),
+}
+
 /// Only the latest tap belongs to the headphones when the cooldown expires.
 #[derive(Default)]
 pub struct Limiter {
     last_write: Option<Instant>,
-    pending: Option<(&'static str, V)>,
+    pending: Option<PendingLimit>,
 }
 
 impl Limiter {
@@ -248,7 +254,7 @@ impl Limiter {
             ("volume_limit_db", V::Choice(i)) if (i as usize) < LIMITS.len() => "volume_limit_db",
             _ => return false,
         };
-        self.pending = Some((key, value));
+        self.pending = Some(PendingLimit::Write(key, value));
         true
     }
 
@@ -257,24 +263,50 @@ impl Limiter {
     }
 
     pub fn pending(&self) -> Option<(&'static str, V)> {
-        self.pending
+        match self.pending? {
+            PendingLimit::Write(row, value) | PendingLimit::Verify(row, value) => Some((row, value)),
+        }
+    }
+
+    fn remaining(&self, now: Instant) -> Option<LimitChange> {
+        let wait = LIMIT_GAP.saturating_sub(now.duration_since(self.last_write?));
+        (!wait.is_zero()).then(|| LimitChange::Waiting(wait.as_nanos().div_ceil(1_000_000) as u32))
     }
 
     pub fn flush(&mut self, link: &mut impl Link, buffer: &mut Vec<u8>, status: &mut Status, now: impl Fn() -> Instant) -> Option<LimitChange> {
-        let (row, value) = self.pending?;
-        let wait = self.last_write.map_or(Duration::ZERO, |at| LIMIT_GAP.saturating_sub(now().duration_since(at)));
-        if !wait.is_zero() {
-            return Some(LimitChange::Waiting(wait.as_nanos().div_ceil(1_000_000) as u32));
+        let pending = self.pending?;
+        if let Some(wait) = self.remaining(now()) {
+            return Some(wait);
         }
         self.pending = None;
-        Some(change_limit(link, buffer, status, &mut self.last_write, now, row, value))
+        match pending {
+            PendingLimit::Write(row, value) => {
+                let change = change_limit(link, buffer, status, &mut self.last_write, &now, row, value);
+                // An ACK can precede the new value in the state report. Give it the
+                // rest of the cooldown, then read once more without repeating the write.
+                if change == LimitChange::NotTaken {
+                    if let Some(wait) = self.remaining(now()) {
+                        self.pending = Some(PendingLimit::Verify(row, value));
+                        return Some(wait);
+                    }
+                }
+                Some(change)
+            }
+            PendingLimit::Verify(row, value) => {
+                if !request(link, buffer, status, REQUEST_STATE, &[]) || limit_of(status).is_none() {
+                    return Some(LimitChange::Unanswered);
+                }
+                let confirmed = values(status).contains(&(row, value));
+                Some(if confirmed { LimitChange::Taken } else { LimitChange::NotTaken })
+            }
+        }
     }
 }
 
 /// How a change of the volume limit went.
 #[derive(Debug, PartialEq)]
 pub enum LimitChange {
-    /// Milliseconds until the latest choice can be sent.
+    /// Milliseconds until the next write or verification.
     Waiting(u32),
     /// Too soon after the last write, or they already hold it: nothing was written.
     Skipped,
@@ -1261,6 +1293,39 @@ mod tests {
         assert_eq!(tap(&mut h, &mut s, &mut last, Instant::now(), "volume_limit_db", V::Choice(2)), LimitChange::Unanswered);
         assert_eq!(limit_of(&s), Some((1, 80)));
         assert_eq!(h.limit_writes, [vec![1, 85]]);
+    }
+
+    #[test]
+    fn a_late_limit_report_keeps_the_selection_without_replaying_the_write() {
+        let (mut h, mut s, mut limit, t) = (Headset::holding(1, 80), status(), Limiter::default(), Instant::now());
+        let mut buffer = Vec::new();
+        // The first state reply after the ACK still contains 80 dB.
+        h.takes = false;
+        limit.select("volume_limit_db", V::Choice(2));
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t), Some(LimitChange::Waiting(1000)));
+        assert_eq!(limit_of(&s), Some((1, 80)));
+        assert_eq!(limit.pending(), Some(("volume_limit_db", V::Choice(2))));
+        h.state[LIMIT_AT + 1] = 85;
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t + LIMIT_GAP), Some(LimitChange::Taken));
+        assert_eq!(limit.pending(), None);
+        assert_eq!(limit_of(&s), Some((1, 85)));
+        assert_eq!(h.limit_writes, [vec![1, 85]]);
+    }
+
+    #[test]
+    fn a_new_tap_supersedes_verification_and_a_real_refusal_settles() {
+        let (mut h, mut s, mut limit, t) = (Headset::holding(1, 80), status(), Limiter::default(), Instant::now());
+        h.takes = false;
+        let mut buffer = Vec::new();
+        limit.select("volume_limit_db", V::Choice(2));
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t), Some(LimitChange::Waiting(1000)));
+        limit.select("volume_limit_db", V::Choice(3));
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t + LIMIT_GAP / 2), Some(LimitChange::Waiting(500)));
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t + LIMIT_GAP), Some(LimitChange::Waiting(1000)));
+        assert_eq!(limit.flush(&mut h, &mut buffer, &mut s, || t + LIMIT_GAP * 2), Some(LimitChange::NotTaken));
+        assert_eq!(limit.pending(), None);
+        assert_eq!(limit_of(&s), Some((1, 80)));
+        assert_eq!(h.limit_writes, [vec![1, 85], vec![1, 90]]);
     }
 
     #[test]

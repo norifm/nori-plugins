@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "soundcore"
-version = "0.10.5"
+version = "0.10.6"
 dependencies = [
  "nori-plugin-sdk",
 ]

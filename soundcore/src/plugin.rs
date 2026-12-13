@@ -105,6 +105,20 @@ impl Buds {
         }
     }
 
+    /// The host saves a tap before its callback runs. A Bluetooth reply to an
+    /// earlier tap must not replace the newer selection while that callback waits.
+    fn can_publish(&self, row: &str, value: V) -> bool {
+        let Some((_, previous)) = self.published.iter().find(|(key, _)| *key == row) else { return true };
+        if *previous == value {
+            return false;
+        }
+        match (row, previous) {
+            ("volume_limit_db", V::Choice(old)) => matches!(rows::get(row), Some(Value::Choice(i)) if i == *old),
+            ("volume_limit", V::Switch(old)) => matches!(rows::get(row), Some(Value::Switch(on)) if on == *old),
+            _ => true,
+        }
+    }
+
     /// Shows in the rows what changed since last time.
     fn publish(&mut self) {
         let mut now = settings::values(&self.status);
@@ -115,7 +129,7 @@ impl Buds {
             }
         }
         let changed: Vec<(String, Value)> =
-            now.iter().filter(|e| !self.published.contains(e)).map(|(r, v)| (r.to_string(), value_of(*v))).collect();
+            now.iter().filter(|(row, value)| self.can_publish(row, *value)).map(|(r, v)| (r.to_string(), value_of(*v))).collect();
         if !changed.is_empty() {
             rows::set(&changed);
         }
