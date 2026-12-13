@@ -586,6 +586,8 @@ impl<H: Host> Provider for SoundCloud<H> {
             Change::Star((StarKind::Song, id, on)) => (if on { Method::Put } else { Method::Delete }, format!("/users/{me}/track_likes/{}", id_of(&id, 't')?)),
             Change::Star((StarKind::Album, id, on)) => (if on { Method::Put } else { Method::Delete }, format!("/users/{me}/playlist_likes/{}", id_of(&id, 's')?)),
             Change::Star((StarKind::Artist, id, on)) => (if on { Method::Post } else { Method::Delete }, format!("/me/followings/{}", id_of(&id, 'u')?)),
+            // Its playlists carry no saved mark to offer one by.
+            Change::Star((StarKind::Playlist, ..)) => return Err(nowhere()),
             Change::CreatePlaylist((name, songs)) => {
                 let tracks = songs.iter().map(|s| id_of(s, 't')).collect::<Result<Vec<u64>, Error>>()?;
                 return self.change_playlist(Method::Post, "/playlists".into(), serde_json::json!({ "title": name, "sharing": "private", "tracks": tracks })).map(drop);

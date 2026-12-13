@@ -180,7 +180,7 @@ fn a_set_fills_in_the_tracks_it_lists_by_id() {
     let mut p = plugin(fake);
     let Ok(Page::Playlist(l)) = p.read(Request::Playlist("sc-s40".into())) else { panic!("a playlist") };
     assert_eq!(l.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sc-t1", "sc-t2", "sc-t3"], "in the set's order");
-    assert_eq!((l.playlist.name.as_str(), l.playlist.owner.as_deref(), l.playlist.song_count), ("Mix", Some("maker"), 3));
+    assert_eq!((l.playlist.name.as_str(), l.playlist.owner.as_deref(), l.playlist.song_count), ("Mix", Some("maker"), Some(3)));
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn signed_in_the_library_is_the_accounts_as_soundclouds_own() {
     assert_eq!(artists.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["sc-u2342913", "sc-u2836180", "sc-u19049343"]);
 
     let Ok(Page::Playlists(lists)) = p.read(Request::Playlists) else { panic!("playlists") };
-    let lists: Vec<(&str, u32)> = lists.iter().map(|l| (l.id.as_str(), l.song_count)).collect();
+    let lists: Vec<(&str, u32)> = lists.iter().map(|l| (l.id.as_str(), l.song_count.unwrap_or_default())).collect();
     assert_eq!(lists, [("sc-s2050462", 2), ("sc-s75", 2), ("sc-s272741983", 50), ("sc-s729308781", 100), ("sc-s713728041", 4), ("sc-s587718525", 4)], "its own, then those it liked");
 
     let Ok(Page::Albums(albums)) = p.read(Request::Albums((AlbumSort::Newest, 50, 0))) else { panic!("albums") };

@@ -209,8 +209,8 @@ fn records_are_noris_under_yt_ids() {
     assert_eq!((a.id.as_str(), a.artist_id.as_deref(), a.year, a.kind), ("yt-MPREb_x", Some("yt-UCa"), 2013, Some(ReleaseKind::Album)));
     let kind = |release_type: Option<&str>| album(yt::Album { release_type: release_type.map(String::from), ..Default::default() }).kind;
     assert_eq!([kind(Some("Single")), kind(Some("EP")), kind(None), kind(Some("Audiobook"))], [Some(ReleaseKind::Single), Some(ReleaseKind::Ep), None, None]);
-    let d = playlist_page(yt::PlaylistPage { playlist: yt::Playlist { id: "VLp".into(), ..Default::default() }, songs: vec![yt::Song { video_id: "v".into(), duration: 7, ..Default::default() }] });
-    assert_eq!((d.playlist.id.as_str(), d.playlist.song_count, d.playlist.duration), ("yt-VLp", 1, 7));
+    let d = playlist_page(yt::PlaylistPage { playlist: yt::Playlist { id: "VLp".into(), ..Default::default() }, songs: vec![yt::Song { video_id: "v".into(), duration: 7, ..Default::default() }], saved: None });
+    assert_eq!((d.playlist.id.as_str(), d.playlist.song_count, d.playlist.duration), ("yt-VLp", Some(1), 7));
 }
 
 #[test]
@@ -654,7 +654,29 @@ fn only_the_accounts_own_playlists_name_no_owner() {
     let Page::Playlist(theirs) = yt.read(Request::Playlist("yt-VLx".into())).unwrap() else { panic!() };
     assert!(theirs.playlist.owner.is_some());
     let own = yt::Playlist { own: true, author: Some("Me".into()), ..Default::default() };
-    assert_eq!(playlist_page(yt::PlaylistPage { playlist: own, songs: Vec::new() }).playlist.owner, None);
+    assert_eq!(playlist_page(yt::PlaylistPage { playlist: own.clone(), songs: Vec::new(), saved: None }).playlist.owner, None);
+}
+
+/// Someone else's playlist says whether it is saved to the library, so its heart can take it out; the
+/// account's own offers no heart.
+#[test]
+fn a_saved_playlist_carries_its_heart() {
+    let theirs = yt::Playlist { author: Some("Pasja informatyki".into()), ..Default::default() };
+    for saved in [Some(true), Some(false), None] {
+        assert_eq!(playlist_page(yt::PlaylistPage { playlist: theirs.clone(), songs: Vec::new(), saved }).playlist.starred, saved);
+    }
+    let own = yt::Playlist { own: true, ..Default::default() };
+    assert_eq!(playlist_page(yt::PlaylistPage { playlist: own, songs: Vec::new(), saved: Some(true) }).playlist.starred, None);
+}
+
+/// A playlist's heart saves it as youtube.com's Save does, which lists it in the library at once.
+#[test]
+fn playlist_favorites_save_and_remove_it_on_youtube() {
+    let mut yt = signed_in(30, vec![answer(200, "", &[]), answer(200, "", &[])]);
+    for on in [true, false] {
+        yt.write(Change::Star((StarKind::Playlist, "yt-VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc".into(), on))).unwrap();
+    }
+    assert_eq!(urls(&yt), ["https://www.youtube.com/youtubei/v1/like/like", "https://www.youtube.com/youtubei/v1/like/removelike"]);
 }
 
 /// A playlist of more than a page shows what came before each next page is asked, then comes whole.
@@ -683,8 +705,16 @@ fn a_long_playlist_shows_each_page_as_it_comes() {
 fn playlists_saved_on_youtube_are_listed() {
     let mut yt = signed_in(30, vec![answer(200, "library_playlists", &[]), answer(200, "youtube_library_playlists", &[])]);
     let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
-    let listed: Vec<(&str, Option<&str>, u32)> = v.iter().map(|p| (p.id.as_str(), p.owner.as_deref(), p.song_count)).collect();
-    assert_eq!(listed[2..], [("yt-VLPLmyownmix01", None, 201), ("yt-VLPL4qIyW8RUjK0JtUGqL6DwaoVhxI7H_b4g", Some("lekturek.pl"), 26), ("yt-VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc", Some("Pasja informatyki"), 7)]);
+    let listed: Vec<_> = v.iter().map(|p| (p.id.as_str(), p.owner.as_deref(), p.song_count, p.starred)).collect();
+    // Those saved from others carry their heart; the account's own none.
+    assert_eq!(
+        listed[2..],
+        [
+            ("yt-VLPLmyownmix01", None, Some(201), None),
+            ("yt-VLPL4qIyW8RUjK0JtUGqL6DwaoVhxI7H_b4g", Some("lekturek.pl"), Some(26), Some(true)),
+            ("yt-VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc", Some("Pasja informatyki"), Some(7), Some(true))
+        ]
+    );
 }
 
 /// The account's saved podcast episodes are no playlist of nori's.
@@ -763,10 +793,17 @@ fn an_ended_session_reminds_until_quieted() {
 /// cookies it is given.
 #[test]
 fn an_ended_session_that_still_works_comes_back() {
-    let mut yt = ended(vec![answer(200, "account_menu", &["SIDCC=cc2"]), answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[])]);
+    let mut yt = ended(vec![
+        answer(200, "account_menu", &["SIDCC=cc2"]),
+        answer(200, "playlist", &[]),
+        answer(200, "library_albums", &[]),
+        answer(200, "library_artists", &[]),
+        answer(200, "library_playlists", &[]),
+        answer(200, "youtube_library_playlists", &[]),
+    ]);
     let Page::Found(v) = yt.read(Request::Starred).unwrap() else { panic!() };
     assert_eq!(v.songs.len(), 3);
-    assert_eq!(urls(&yt), [ACCOUNT_MENU, BROWSE, BROWSE, BROWSE]);
+    assert_eq!(urls(&yt)[..4], [ACCOUNT_MENU, BROWSE, BROWSE, BROWSE]);
     same((yt.account_state(), yt.rules(profile("yt"), false)), (AccountState::SignedIn, Some(rules(true))));
     assert!(stored(&yt).unwrap().cookies.contains("SIDCC=cc2"));
 }
@@ -836,11 +873,31 @@ fn a_play_goes_into_the_history() {
     assert_eq!(urls(&yt), ["https://music.youtube.com/youtubei/v1/player", "https://s.youtube.com/api/stats/playback"]);
 }
 
+/// Favorites still come when the library's playlists cannot be read.
+#[test]
+fn favorites_come_without_the_playlists_they_cannot_read() {
+    let mut yt = signed_in(30, vec![answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[]), answer(500, "", &[])]);
+    let Page::Found(v) = yt.read(Request::Starred).unwrap() else { panic!() };
+    assert_eq!((v.songs.len(), v.albums.len(), v.artists.len(), v.playlists.len()), (3, 2, 2, 0));
+}
+
 #[test]
 fn favorites_include_likes_saved_albums_and_subscriptions() {
-    let mut yt = signed_in(30, vec![answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[])]);
+    let mut yt = signed_in(30, vec![
+        answer(200, "playlist", &[]),
+        answer(200, "library_albums", &[]),
+        answer(200, "library_artists", &[]),
+        answer(200, "library_playlists", &[]),
+        answer(200, "youtube_library_playlists", &[]),
+    ]);
     let Page::Found(v) = yt.read(Request::Starred).unwrap() else { panic!() };
     assert_eq!(v.songs.len(), 3);
+    // Others' playlists saved to the library, each with its heart; the account's own are not favorites.
+    let saved: Vec<(&str, Option<bool>)> = v.playlists.iter().map(|p| (p.id.as_str(), p.starred)).collect();
+    assert_eq!(
+        saved,
+        [("yt-VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs", Some(true)), ("yt-VLPL4qIyW8RUjK0JtUGqL6DwaoVhxI7H_b4g", Some(true)), ("yt-VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc", Some(true))]
+    );
     assert!(v.songs.iter().all(|s| s.starred && s.id.starts_with("yt-")));
     assert_eq!((v.albums.len(), v.artists.len()), (2, 2));
     assert!(v.albums.iter().all(|a| a.starred && a.id.starts_with("yt-MPREb_")));
@@ -1028,7 +1085,7 @@ fn playlists_show_the_changes_made_here_at_once() {
     yt.write(Change::DeletePlaylist("yt-VLLM".into())).unwrap();
     let Page::Playlists(v) = yt.read(Request::Playlists).unwrap() else { panic!() };
     let shown: Vec<_> = v.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.song_count)).collect();
-    assert_eq!(shown[0], ("yt-VLPL1", "Mine", 2));
+    assert_eq!(shown[0], ("yt-VLPL1", "Mine", Some(2)));
     assert_eq!((shown[1].0, shown[1].1), (own, "Ours"));
     assert_eq!(v.len(), 2, "the liked songs' list is gone");
     let Page::Playlist(page) = yt.read(Request::Playlist(own.into())).unwrap() else { panic!() };

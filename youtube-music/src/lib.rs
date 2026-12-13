@@ -213,10 +213,20 @@ fn playlist(l: yt::Playlist, songs: &[Song]) -> Playlist {
         name: l.title,
         comment: l.description,
         owner: l.author.or(made),
-        song_count: l.song_count.unwrap_or(songs.len() as u32),
+        // Unknown until opened where YouTube does not count it (Liked Music): nori says no count rather than 0.
+        song_count: l.song_count.or((!songs.is_empty()).then_some(songs.len() as u32)),
         duration: songs.iter().map(|s| s.duration).sum(),
         cover: l.thumbnail.as_deref().map(cover),
+        starred: None,
     }
+}
+
+/// Someone else's playlist the library lists: saved there, so its heart takes it out.
+fn saved_playlist(l: yt::Playlist) -> Playlist {
+    let saved = !l.own && l.author.is_some();
+    let mut p = playlist(l, &[]);
+    p.starred = saved.then_some(true);
+    p
 }
 
 /// A playlist's page, which says whether it is the account's own: any other names who made it.
@@ -225,6 +235,8 @@ fn playlist_page(p: yt::PlaylistPage) -> PlaylistPage {
     let own = p.playlist.own;
     let mut playlist = playlist(p.playlist, &songs);
     playlist.owner = if own { None } else { playlist.owner.or_else(|| Some(YOUTUBE.to_string())) };
+    // Whether it is saved to the library, where its page offers that (not the account's own).
+    playlist.starred = if own { None } else { p.saved };
     PlaylistPage { playlist, songs }
 }
 
@@ -528,7 +540,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 let lists = self.after(block(api.library_playlists(t)))?;
                 self.open.keep_art(&lists);
                 let lists = self.open.written.lists(lists, Instant::now());
-                Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(|p| playlist(p, &[])).collect())
+                Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(saved_playlist).collect())
             }
             Request::Albums((_, _, 0)) if signed_in => Page::Albums(saved_albums(self.after(block(api.library_albums(t)))?)),
             Request::Artists if signed_in => Page::Artists(subscriptions(self.after(block(api.library_artists(t)))?)),
@@ -536,13 +548,13 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             Request::Starred if signed_in => {
                 let favorites = self.after(block(api.favorites(t)))?;
                 let liked = songs(favorites.songs).into_iter().map(|s| Song { starred: true, ..s }).collect();
-                Page::Found(Found { songs: liked, albums: saved_albums(favorites.albums), artists: subscriptions(favorites.artists), playlists: Vec::new() })
+                Page::Found(Found { songs: liked, albums: saved_albums(favorites.albums), artists: subscriptions(favorites.artists), playlists: favorites.playlists.into_iter().map(saved_playlist).collect() })
             }
             _ => Page::None,
         })
     }
 
-    /// Signed-in favorites change song likes, saved albums and artist subscriptions.
+    /// Signed-in favorites change song likes, saved albums, saved playlists and artist subscriptions.
     /// Only completed plays go into history. New playlists are private.
     fn write(&mut self, change: Change) -> Result<(), Error> {
         if !self.signed_in() {
@@ -559,6 +571,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                     StarKind::Song => block(api.like(wire, id, on)),
                     StarKind::Artist => block(api.subscribe(wire, id, on)),
                     StarKind::Album => block(api.save_album(wire, id, on)),
+                    StarKind::Playlist => block(api.save_playlist(wire, id, on)),
                 };
                 self.after(r)
             }
@@ -673,7 +686,6 @@ const COUNTRIES: &[&str] = &[
 
 const MANIFEST: Manifest = Manifest {
     rows: &[Row::choice(HOME_COUNTRY, COUNTRIES, 0).hint("home_country_hint")],
-    search_parts: true,
     cache_mb: 1,
     net: &[
         "music.youtube.com",

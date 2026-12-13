@@ -331,9 +331,10 @@ impl Set {
             name: self.title.clone(),
             comment: self.description.clone().filter(|d| !d.is_empty()),
             owner: self.user.as_ref().map(|u| u.username.clone()),
-            song_count: self.playable(),
+            song_count: Some(self.playable()),
             duration: (self.duration / 1000) as u32,
             cover: self.cover(),
+            starred: None,
         }
     }
 
@@ -358,7 +359,7 @@ impl Set {
 
     pub fn playlist_page(&self, filled: &[Track]) -> PlaylistPage {
         let songs = self.songs(filled);
-        PlaylistPage { playlist: Playlist { song_count: songs.len() as u32, ..self.playlist() }, songs }
+        PlaylistPage { playlist: Playlist { song_count: Some(songs.len() as u32), ..self.playlist() }, songs }
     }
 }
 
