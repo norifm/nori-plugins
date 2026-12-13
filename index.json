@@ -380,6 +380,13 @@
       "id": "fm.nori.soundcore",
       "versions": [
         {
+          "version": "0.10.3",
+          "api": 7,
+          "released": "2026-12-13",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/soundcore-0.10.3/soundcore-0.10.3.noriplugin",
+          "sha256": "cf873c8426b3a32453c53827a07929f4b8036350783913b3660ddf488c222eb1"
+        },
+        {
           "version": "0.10.2",
           "api": 7,
           "released": "2026-11-22",
@@ -438,7 +445,7 @@
       ],
       "name": "Soundcore",
       "about": "Battery, noise control and settings for Soundcore headphones.",
-      "source": "https://github.com/norifm/nori-plugins/tree/soundcore-0.10.2/soundcore",
+      "source": "https://github.com/norifm/nori-plugins/tree/soundcore-0.10.3/soundcore",
       "points": [
         "lifecycle",
         "hooks",
