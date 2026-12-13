@@ -138,6 +138,13 @@ impl<H: Host + Sync> YouTube<H> {
         }
     }
 
+    /// Drops the profile's visitor id, here and in the store: the next call is a new visitor's, whose id is
+    /// kept in its place ([`YouTube::after`]). For a visitor whose streams YouTube serves only in part.
+    pub(crate) fn forget_visitor(&mut self) {
+        self.open.api.set_visitor(None);
+        self.host.remove(&visitor_key(&self.open.profile));
+    }
+
     /// After a call: a visitor id and cookies YouTube gave are kept at once; a session it refused is
     /// marked ended, with the cookies it last had.
     pub(crate) fn after<T>(&mut self, r: yt::Result<T, Error>) -> Result<T, Error> {

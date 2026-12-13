@@ -111,7 +111,23 @@ fn source(format: &yt::Format, use_: StreamUse) -> StreamSource {
     StreamSource { url, length, part: Some(yt::PART) }
 }
 
+/// Whether YouTube marked stream `url` as one it serves only the start of: the experiment `52227522` among
+/// its `fexp` flags.
+fn capped(url: &str) -> bool {
+    url.split(['?', '&']).filter_map(|p| p.strip_prefix("fexp=")).any(|flags| flags.split("%2C").flat_map(|f| f.split(',')).any(|f| f == "52227522"))
+}
+
 impl<H: Host + Sync> YouTube<H> {
+    /// Video `video`'s stream as YouTube gives it now: through the account's players while signed in.
+    fn resolve(&mut self, video: &str, now: Instant) -> Result<yt::Stream, Error> {
+        let result = if self.signed_in() {
+            self.open.streams.resolve(&self.host, &self.open.api, video, now)
+        } else {
+            block(self.open.api.player(&Wire(&self.host), video))
+        };
+        self.after(result)
+    }
+
     pub(crate) fn stream(&mut self, video: &str, use_: StreamUse) -> Result<StreamSource, Error> {
         let now = Instant::now();
         if let Some(format) = self.open.streams.get(video, now) {
@@ -121,12 +137,15 @@ impl<H: Host + Sync> YouTube<H> {
         if self.signed_in() {
             self.fresh_session(crate::account::unix_now());
         }
-        let result = if self.signed_in() {
-            self.open.streams.resolve(&self.host, &self.open.api, video, now)
-        } else {
-            block(self.open.api.player(&Wire(&self.host), video))
-        };
-        let stream = self.after(result)?;
+        let mut stream = self.resolve(video, now)?;
+        if capped(&stream.format.url) {
+            // YouTube serves some visitors' streams only up to about their first megabyte (a minute or so),
+            // then answers 403 (the URL's `fexp` holds 52227522; seen since late November 2026). A new visitor
+            // is served whole streams.
+            self.host.log(&format!("YouTube stream of {video} stops after its first minute: asked again as a new visitor"));
+            self.forget_visitor();
+            stream = self.resolve(video, now)?;
+        }
         self.host.log(&format!("YouTube stream of {video}: itag {}, {}", stream.format.itag, stream.format.mime));
         let src = source(&stream.format, use_);
         self.open.streams.keep(video, stream, now);

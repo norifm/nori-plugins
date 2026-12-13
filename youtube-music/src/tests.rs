@@ -402,6 +402,47 @@ fn a_stream_is_resolved_once_until_refused() {
     assert!(yt.source("yt-gone".into(), None, StreamUse::Playback).is_err(), "a failed request fails the source");
 }
 
+/// The player fixture's answer, its streams flagged `fexp` and its visitor `visitor`.
+fn player_with(fexp: &str, visitor: &str) -> yt::Response {
+    let mut v: serde_json::Value = serde_json::from_str(&fixture("player")).unwrap();
+    for f in v["streamingData"]["adaptiveFormats"].as_array_mut().unwrap() {
+        let url = format!("{}&fexp={fexp}", f["url"].as_str().unwrap());
+        f["url"] = url.into();
+    }
+    v["responseContext"] = serde_json::json!({ "visitorData": visitor });
+    response(v.to_string())
+}
+
+/// YouTube serves some visitors only the first megabyte of a stream, then 403 (`fexp` 52227522): such a
+/// stream is asked again at once as a new visitor, whose id is kept in place of the old.
+#[test]
+fn a_stream_served_only_in_part_is_asked_again_as_a_new_visitor() {
+    let store = BTreeMap::from([("yt/visitor".to_string(), b"OLD".to_vec())]);
+    let mut yt = opened(store, vec![player_with("51565116%2C52227522", "OLD"), player_with("51565116", "NEW")]);
+    let src = yt.source("yt-dQw4w9WgXcQ".into(), None, StreamUse::Playback).unwrap();
+    assert!(src.url.ends_with("fexp=51565116"), "{}", src.url);
+    assert_eq!(asked(&yt), 2);
+    assert_eq!(header(&yt, 0, "X-Goog-Visitor-Id").as_deref(), Some("OLD"));
+    assert!(header(&yt, 1, "X-Goog-Visitor-Id").is_none(), "asked as a new visitor");
+    assert_eq!(yt.host.get("yt/visitor").as_deref(), Some(&b"NEW"[..]));
+    // A stream YouTube serves whole keeps its visitor.
+    let mut yt = opened(BTreeMap::from([("yt/visitor".to_string(), b"OLD".to_vec())]), vec![player_with("51565116%2C52338435", "OLD")]);
+    yt.source("yt-dQw4w9WgXcQ".into(), None, StreamUse::Playback).unwrap();
+    assert_eq!((asked(&yt), yt.host.get("yt/visitor")), (1, Some(b"OLD".to_vec())));
+}
+
+/// A stream refused under a mark not known yet is asked again as a new visitor.
+#[test]
+fn a_refused_stream_is_asked_again_as_a_new_visitor() {
+    let store = BTreeMap::from([("yt/visitor".to_string(), b"OLD".to_vec())]);
+    let mut yt = opened(store, vec![player_with("1", "OLD"), player_with("1", "NEW")]);
+    yt.source("yt-dQw4w9WgXcQ".into(), None, StreamUse::Playback).unwrap();
+    yt.refused("yt-dQw4w9WgXcQ".into());
+    yt.source("yt-dQw4w9WgXcQ".into(), None, StreamUse::Playback).unwrap();
+    assert!(header(&yt, 1, "X-Goog-Visitor-Id").is_none());
+    assert_eq!(yt.host.get("yt/visitor").as_deref(), Some(&b"NEW"[..]));
+}
+
 fn response(body: impl Into<Vec<u8>>) -> yt::Response {
     yt::Response { status: 200, body: body.into(), ..Default::default() }
 }
