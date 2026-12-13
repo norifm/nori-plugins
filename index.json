@@ -201,6 +201,13 @@
       "id": "fm.nori.ratings",
       "versions": [
         {
+          "version": "0.2.0",
+          "api": 10,
+          "released": "2026-12-13",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/ratings-0.2.0/ratings-0.2.0.noriplugin",
+          "sha256": "3419a7fd2dbc6b31ea4272afa2a11919777482c4990573eb7ce66d3c254a2d26"
+        },
+        {
           "version": "0.1.0",
           "api": 7,
           "released": "2026-12-08",
@@ -210,7 +217,7 @@
       ],
       "name": "Ratings",
       "about": "Rate songs and albums on a Subsonic server from their menu.",
-      "source": "https://github.com/norifm/nori-plugins/tree/ratings-0.1.0/ratings",
+      "source": "https://github.com/norifm/nori-plugins/tree/ratings-0.2.0/ratings",
       "points": [
         "slots"
       ],
