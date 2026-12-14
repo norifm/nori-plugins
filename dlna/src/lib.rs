@@ -1,5 +1,5 @@
 // nori-dlna: a nori plugin that plays on UPnP/DLNA renderers.
-// Copyright (C) 2026 Askamov. Licensed under AGPL-3.0-or-later; see LICENSE.
+// Copyright (C) 2026 Askamov. Licensed under MIT; see LICENSE.
 
 //! Finds UPnP/DLNA renderers (network receivers, speakers, TVs) over SSDP and offers them in nori's
 //! devices list. Picking one casts to it in one of two ways:
