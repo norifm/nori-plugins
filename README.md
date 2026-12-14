@@ -1,9 +1,9 @@
 # nori plugins
 
-This repository holds nori's own plugins and the plugin repo that nori lists by default. Each plugin is
-a WebAssembly component built with nori's plugin SDK. To learn how plugins work and how to write one,
-see [Plugins](https://github.com/norifm/nori/blob/master/docs/developers/plugins.md) in nori's developer
-docs.
+This repository holds the official and community plugins listed in nori's built-in plugin catalog. Each
+plugin is a WebAssembly component built with nori's plugin SDK. To learn how plugins work and how to write
+one, see [Plugins](https://github.com/norifm/nori/blob/master/docs/developers/plugins.md) in nori's
+developer docs.
 
 ## The plugins
 
@@ -22,6 +22,33 @@ Each plugin's `README.md` is what listeners read on its page in nori.
 
 Plugins for nori's developers (its checks' fixtures, examples, our own hardware) are in
 [nori-dev-plugins](https://github.com/norifm/nori-dev-plugins).
+
+## Submit a plugin
+
+To list a plugin in nori's built-in catalog, fork this repository, add your plugin crate to the workspace,
+and open a pull request:
+
+1. Add the crate directory to `members` in `Cargo.toml`, and inherit `edition.workspace = true`,
+   `license.workspace = true` (MIT), and `nori-plugin-sdk.workspace = true`.
+2. Set `authors` in your plugin's `Cargo.toml`.
+3. Pick a plugin ID in your `Manifest`:
+   - Use `community.<name>` for new plugins.
+   - If you are moving an existing standalone plugin into this repo, keep its reverse-DNS ID so existing
+     installs continue to update cleanly.
+   - `fm.nori.*` is reserved for nori's own plugins. Once published, a plugin ID is permanent.
+4. Include `README.md`, `strings/en.toml` (with `name` and `about`), and optionally `icon.svg` and
+   `icon.png`.
+5. Run `cargo test --workspace --locked`, `python3 tools/pack.py <plugin>`, and `python3 tools/check.py`
+   before opening the PR. Do not edit `index.json` by hand.
+
+To publish an update, bump `version` in your plugin's `Cargo.toml` and open a PR. Maintainers review every
+PR, merge it, and push the `<plugin>-<version>` tag to build and publish the release. Because plugins here
+are MIT-licensed, nori maintainers may also patch community plugins directly to keep them compatible with
+new plugin APIs or to add support for new nori features.
+
+If you prefer to keep a separate repository or use another license, you can host your own `index.json`
+repo instead; see
+[How plugins reach listeners](https://github.com/norifm/nori/blob/master/docs/developers/plugins.md#how-plugins-reach-listeners).
 
 ## Build a plugin
 
@@ -69,4 +96,5 @@ it by the address of its `index.json`. The index format, signatures and API vers
 
 ## License
 
-AGPL-3.0-or-later; the full text is in [LICENSE](LICENSE).
+MIT; the full text is in [LICENSE](LICENSE). `soundcore` is derived from OpenSCQ30 and remains
+GPL-3.0-or-later.

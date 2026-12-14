@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: index.json is not edited by hand
+        run: |
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- index.json | grep -q .; then
+            echo "error: do not edit index.json in a pull request; maintainers update it on release"
+            exit 1
+          fi
+      - run: rustup show
+      - run: cargo test --workspace --locked
+      - run: python3 tools/pack.py
+      - run: python3 tools/check.py --require-packed
