@@ -12,6 +12,8 @@ use account::unix_now;
 struct Fake {
     answers: Mutex<Vec<yt::Response>>,
     country: Option<u32>,
+    selected: Option<String>,
+    offered: Mutex<Vec<(String, String)>>,
     player: Mutex<Option<Vec<u8>>>,
     asked: Mutex<Vec<yt::Request>>,
     store: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -20,6 +22,14 @@ struct Fake {
 }
 
 impl Host for Fake {
+    fn home_filter(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
+    fn offer_filters(&self, filters: &[(String, String)]) {
+        *self.offered.lock().unwrap() = filters.to_vec();
+    }
+
     fn home_country(&self) -> Option<u32> {
         self.country
     }
@@ -211,6 +221,34 @@ fn records_are_noris_under_yt_ids() {
     assert_eq!([kind(Some("Single")), kind(Some("EP")), kind(None), kind(Some("Audiobook"))], [Some(ReleaseKind::Single), Some(ReleaseKind::Ep), None, None]);
     let d = playlist_page(yt::PlaylistPage { playlist: yt::Playlist { id: "VLp".into(), ..Default::default() }, songs: vec![yt::Song { video_id: "v".into(), duration: 7, ..Default::default() }], saved: None });
     assert_eq!((d.playlist.id.as_str(), d.playlist.song_count, d.playlist.duration), ("yt-VLp", Some(1), 7));
+}
+
+#[test]
+fn home_choices_use_the_providers_params_only_on_the_first_page() {
+    use serde_json::{json, Value};
+    let mut first: Value = serde_json::from_str(&fixture("home")).unwrap();
+    let chip = |name, id, params| json!({"chipCloudChipRenderer": {
+        "text": {"runs": [{"text": name}]},
+        "navigationEndpoint": {"browseEndpoint": {"browseId": id, "params": params}}
+    }});
+    first["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["header"] =
+        json!({"chipCloudRenderer": {"chips": [
+            chip("Lo-fi", "FEmusic_home", "x%2By"), chip("Podcasts", "FEmusic_home", "p"),
+            chip("Other", "not-home", "z"), chip("Empty", "FEmusic_home", "")
+        ]}});
+    let mut page = answer(200, "home", &[]);
+    page.body = first.to_string().into_bytes();
+    let mut yt = youtube(vec![page, answer(200, "home_more", &[]), answer(200, "queue", &[]),
+        answer(200, "home", &[]), answer(200, "home_more", &[]), answer(200, "queue", &[])]);
+    yt.read(Request::HomeFeed).unwrap();
+    assert_eq!(*yt.host.offered.lock().unwrap(), [("x%2By".into(), "Lo-fi".into())]);
+    yt.host.selected = Some("x%2By".into());
+    yt.read(Request::HomeFeed).unwrap();
+    let requests = yt.host.asked.lock().unwrap();
+    let bodies: Vec<Value> = requests.iter().filter(|r| r.url.contains("/browse")).map(|r| serde_json::from_str(r.body.as_ref().unwrap()).unwrap()).collect();
+    assert_eq!(bodies[2]["params"], "x%2By");
+    assert!(bodies[0].get("params").is_none() && bodies[3].get("params").is_none());
+    assert_eq!(bodies[3]["continuation"], "FIXTURE_CONTINUATION");
 }
 
 #[test]

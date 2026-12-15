@@ -528,7 +528,13 @@ impl<H: Host + Sync> Provider for YouTube<H> {
             }
             Request::HomeFeed => {
                 let country = self.host.home_country().filter(|&i| i != 0).and_then(|i| COUNTRIES.get(i as usize)).copied();
-                let shelves = self.after(block(api.home_in(t, country)))?;
+                let filter = self.host.home_filter();
+                let (shelves, mut filters) = self.after(block(api.home_feed(t, country, filter.as_deref())))?;
+                if filter.is_none() {
+                    // WEB_REMIX requests English labels. Nori cannot play podcasts.
+                    filters.retain(|(_, label)| label != "Podcasts");
+                    self.host.offer_filters(&filters);
+                }
                 for s in &shelves {
                     let cards = s.items.iter().filter_map(|i| if let yt::Item::Playlist(p) = i { Some(p.clone()) } else { None }).collect::<Vec<_>>();
                     self.open.keep_art(&cards);
