@@ -771,6 +771,40 @@
         "lh3.googleusercontent.com"
       ],
       "category": "service"
+    },
+    {
+      "id": "net.arda0.discord-rich-presence",
+      "versions": [
+        {
+          "version": "2.0.1",
+          "api": 10,
+          "released": "2026-12-15",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/discord-presence-2.0.1/discord-presence-2.0.1.noriplugin",
+          "sha256": "b8ff79d25f37f36c0547f89ad1e7dea0465bd89f4a1243f43ccc84d843710e10"
+        }
+      ],
+      "name": "Discord Rich Presence",
+      "about": "Shows the song you're playing on your Discord profile.",
+      "source": "https://github.com/norifm/nori-plugins/tree/discord-presence-2.0.1/discord-presence",
+      "points": [
+        "lifecycle",
+        "hooks"
+      ],
+      "imports": [
+        "http",
+        "log",
+        "pipes",
+        "rows",
+        "session",
+        "subsonic",
+        "timers",
+        "types"
+      ],
+      "net": [
+        "server"
+      ],
+      "category": "other",
+      "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/discord-presence/README.md"
     }
   ]
 }
