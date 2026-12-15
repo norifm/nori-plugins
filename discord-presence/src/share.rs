@@ -5,7 +5,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nori_plugin_sdk::types::{ErrorKind, Song};
-use nori_plugin_sdk::{http, log, store, subsonic};
+use crate::{log, session};
+#[cfg(not(test))]
+use nori_plugin_sdk::{http, subsonic};
+#[cfg(test)]
+use crate::tests::{http, subsonic};
 use serde_json::Value;
 
 /// how long a share works.
@@ -14,27 +18,36 @@ const LIFETIME_MS: u64 = 2 * 60 * 60 * 1000; // 2 hours
 /// status doesn't die while they listen.
 const LEFT_TO_REUSE_MS: u64 = 30 * 60 * 1000; // 30 minutes
 
-/// the share made for the track playing now: its song id, link and expiry (ms since the epoch).
+/// Keep the artwork only as long as the share it came from. Song IDs are local to a profile.
 #[derive(Default)]
 pub struct Kept {
+    profile: String,
+    image: Option<String>,
     song: String,
     url: String,
     expires_ms: u64,
 }
 
+pub fn current(profile: &str) -> bool {
+    session::current_profile().is_some_and(|p| p.id == profile)
+}
+
 impl Kept {
     /// a share link for `song`: the one kept while it has time left, else a new one. Err says why
     /// there is none, in a few words for the status line.
-    pub fn link(&mut self, song: &Song) -> Result<String, String> {
-        let now = now_ms();
-        if self.song == song.id && self.expires_ms > now + LEFT_TO_REUSE_MS {
-            return Ok(self.url.clone());
-        }
+    pub fn link(&mut self, profile: &str, song: &Song) -> Result<String, String> {
         // Songs from other places (a streaming plugin, octo-fiesta's `ext-` ones) aren't on the server.
         if song.external || song.id.is_empty() {
             return Err("song isn't on your server".into());
         }
 
+        let now = now_ms();
+        if self.profile == profile && self.song == song.id && self.expires_ms > now + LEFT_TO_REUSE_MS {
+            return Ok(self.url.clone());
+        }
+        if !current(profile) || !crate::switch_row("auto_share") {
+            return Err("sharing settings changed".into());
+        }
         let expires_ms = now + LIFETIME_MS;
         let params = [("id".to_string(), song.id.clone()), ("expires".to_string(), expires_ms.to_string()), ("description".to_string(), "Discord".to_string())];
         let body = subsonic::call("createShare", &params).map_err(|e| match e.kind {
@@ -56,28 +69,28 @@ impl Kept {
             format!("link isn't public: {url}")
         })?;
 
-        *self = Kept { song: song.id.clone(), url: url.clone(), expires_ms };
+        if !current(profile) {
+            return Err("profile changed".into());
+        }
+        *self = Kept { profile: profile.to_string(), image: None, song: song.id.clone(), url: url.clone(), expires_ms };
         Ok(url)
+    }
+
+    pub fn cover(&mut self) -> Option<String> {
+        if self.image.is_none() {
+            self.image = cover(&self.url);
+        }
+        self.image.clone()
     }
 }
 
-/// store key of a song's cover from its share page.
-const COVER: &str = "srvcover1|";
 /// pixels asked from the server; its share page offers 300.
 const COVER_SIZE: &str = "512";
 
 /// the song's cover on your own server, public through its share: Navidrome's share page names it
 /// (`og:image`, `/share/img/<token>?size=300`) and serves it without a login. token is the track's
 /// id signed by the server.
-pub fn cover(song_id: &str, share_url: Option<&str>) -> Option<String> {
-    if song_id.is_empty() {
-        return None;
-    }
-    let key = format!("{COVER}{song_id}");
-    if let Some(kept) = store::get(&key).and_then(|v| String::from_utf8(v).ok()) {
-        return Some(kept);
-    }
-    let share_url = share_url?;
+fn cover(share_url: &str) -> Option<String> {
     let request = http::Request { method: http::Method::Get, url: share_url.to_string(), headers: Vec::new(), body: None, timeout_ms: Some(4000) };
     let page = match http::fetch(&request) {
         Ok(r) if r.status == 200 => String::from_utf8_lossy(&r.body).into_owned(),
@@ -103,8 +116,6 @@ pub fn cover(song_id: &str, share_url: Option<&str>) -> Option<String> {
     if url.len() > 256 {
         return None;
     }
-    // a full store just means reading the page again next time.
-    let _ = store::set(&key, url.as_bytes());
     Some(url)
 }
 

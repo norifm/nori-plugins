@@ -11,7 +11,10 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 use nori_plugin_sdk::pipes::Pipe;
+#[cfg(test)]
+use crate::tests::Pipe;
 use nori_plugin_sdk::types::ErrorKind;
 use serde_json::{json, Value};
 
@@ -80,10 +83,33 @@ impl Conn {
         // READY, or a close saying why not
         let (op, body) = conn.frame(Duration::from_millis(READY_MS))?;
         if op == OP_FRAME && body["evt"] == "READY" {
+            // READY and CLOSE can arrive in the same read.
+            if !conn.is_open() {
+                return Err(Fail::NoDiscord);
+            }
             Ok(self)
         } else {
             Err(Fail::Refused(message(&body)))
         }
+    }
+
+    /// No request is outstanding here. Drain queued frames before sharing, since a PING
+    /// can precede a CLOSE. A quiet pipe is ready. A partial frame or EOF isn't.
+    pub fn is_open(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(CONNECT_MS.into());
+        while Instant::now() < deadline {
+            if self.buf.is_empty() {
+                match self.pipe.read(16 * 1024, 1) {
+                    Ok(bytes) if bytes.is_empty() => return false,
+                    Ok(bytes) => self.buf = bytes,
+                    Err(e) => return e.kind == ErrorKind::Timeout,
+                }
+            }
+            if self.read_frame(deadline).is_err() {
+                return false;
+            }
+        }
+        false
     }
 
     /// sets the activity (status row) for the plugin's client id, or clears it if `None`
@@ -119,22 +145,30 @@ impl Conn {
     fn frame(&mut self, timeout: Duration) -> Result<(u32, Value), Fail> {
         let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let head = self.read_exact(8, left)?;
-            let op = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-            let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-            if len > 64 * 1024 {
-                return Err(Fail::Broken(format!("a frame of {len} bytes")));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let body = self.read_exact(len, left.max(Duration::from_millis(200)))?;
-            let body: Value = serde_json::from_slice(&body).map_err(|e| Fail::Broken(e.to_string()))?;
-            match op {
-                OP_PING => self.send(OP_PONG, &body)?,
-                OP_CLOSE => return Err(Fail::Refused(message(&body))),
-                _ => return Ok((op, body)),
+            let (op, body) = self.read_frame(deadline)?;
+            if op != OP_PING {
+                return Ok((op, body));
             }
         }
+    }
+
+    fn read_frame(&mut self, deadline: Instant) -> Result<(u32, Value), Fail> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let head = self.read_exact(8, left)?;
+        let op = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if len > 64 * 1024 {
+            return Err(Fail::Broken(format!("a frame of {len} bytes")));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let body = self.read_exact(len, left.max(Duration::from_millis(200)))?;
+        let body: Value = serde_json::from_slice(&body).map_err(|e| Fail::Broken(e.to_string()))?;
+        match op {
+            OP_PING => self.send(OP_PONG, &body)?,
+            OP_CLOSE => return Err(Fail::Refused(message(&body))),
+            _ => {}
+        }
+        Ok((op, body))
     }
 
     /// exactly `n` bytes, from what was read before and then the socket, bytes past `n` stay buffered.

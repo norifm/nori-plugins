@@ -11,7 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nori_plugin_sdk::hooks::Event;
 use nori_plugin_sdk::types::{Song, Value};
-use nori_plugin_sdk::{log, rows, session, timers, Category, Glyph, Hook, Hooks, Lifecycle, Manifest, Permission, Row, RowKind};
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use tests::{log, rows, session};
+#[cfg(not(test))]
+use nori_plugin_sdk::{log, rows, session};
+use nori_plugin_sdk::{timers, Category, Glyph, Hook, Hooks, Lifecycle, Manifest, Permission, Row, RowKind};
 use serde_json::{json, Map};
 
 use ipc::{Conn, Fail};
@@ -32,8 +39,6 @@ struct Presence {
     conn: Option<Conn>,
     /// the client id `conn` was opened with; a change reconnects.
     conn_id: String,
-    /// the last song nori said is playing.
-    song: Option<Song>,
     /// the share link of the track playing, while it lasts.
     share: share::Kept,
     /// when the song started by the progress bar Discord shows (ms since the epoch); None while it
@@ -55,82 +60,99 @@ const WATCH_MS: u32 = 2000;
 const DRIFT_MS: u64 = 2500;
 /// how long the timer waits between tries while Discord can't be reached.
 const RETRY_MS: u64 = 10_000;
-/// Discord takes about 5 activity updates per 20 s on one connection; we stay under it.
+/// Reserve Discord's fifth update for clearing the activity, even with the window closed.
 const RATE_MAX: usize = 4;
 const RATE_WINDOW_MS: u64 = 20_000;
 
 impl Presence {
-    /// sends what plays now to Discord (or clears it), connecting first when needed.
-    fn update(&mut self) {
-        let client_id = app_id();
+    fn connect(&mut self, client_id: &str) -> Result<(), Fail> {
+        if self.conn.is_none() || self.conn_id != client_id {
+            self.conn = Some(Conn::open(client_id)?);
+            self.conn_id = client_id.to_string();
+        }
+        Ok(())
+    }
 
-        // Fast skipping: hold back, and send what plays then on the next event or timer tick.
+    fn update(&mut self) {
+        let profile = switch_row("auto_share").then(session::current_profile).flatten();
+        let now = session::now();
+        let song = now.song.filter(|_| now.playing);
         if !self.may_send() {
-            self.pending = true;
+            self.pending = song.is_some();
+            // The visible-only timer can't clear a paused song in the background.
+            if !self.pending {
+                return self.clear();
+            }
             return status("st_held", &[]);
         }
 
-        let now = session::now();
-        if let Some(song) = now.song.clone() {
-            self.song = Some(song);
+        let client_id = app_id();
+        // A kept pipe can have closed since the previous song. Check before creating a public link.
+        if profile.is_some() && song.is_some() && self.conn.as_mut().is_some_and(|c| !c.is_open()) {
+            self.conn = None;
         }
-        // What the status line says about the buttons, since Discord hides your own from you.
-        let mut sent = String::new();
-        // The song's start by nori's position: the progress bar's start, while playing.
-        let start_ms = now.playing.then(|| now_ms().saturating_sub(now.position_ms));
-        // Nothing while paused: the status clears until the song plays again.
-        let activity = match (&self.song, start_ms) {
-            (Some(song), Some(start_ms)) => {
-                // A share is made for any song on the server: its page is where the cover comes from.
-                // The link itself goes on the status only when auto share is on.
-                let share = self.share.link(song);
-                let shared = switch_row("auto_share");
-                let links = Links {
-                    share: if shared { share.as_ref().ok().cloned() } else { None },
-                    listen: shared && switch_row("listen_button"),
-                    custom: custom_button(),
-                };
-                sent = match (&share, shared) {
-                    (Err(why), true) => format!("no share link: {why}"),
-                    _ => links.said(),
-                };
-                let image = cover_for(song, share.as_deref().ok());
-                Some(activity(song, start_ms, &links, image))
-            }
-            _ => None,
+        if let Err(f) = self.connect(&client_id) {
+            return self.failed(f);
+        }
+        let Some(song) = song else { return self.clear() };
+        let start_ms = now_ms().saturating_sub(now.position_ms);
+        let mut image = song.cover.as_deref().and_then(public_cover);
+        let mut links = Links {
+            share: None,
+            listen: profile.is_some() && switch_row("listen_button"),
+            custom: custom_button(),
         };
+        let mut sent = links.said();
+        if let Some(profile) = &profile {
+            match self.share.link(&profile.id, &song) {
+                Ok(url) => {
+                    links.share = Some(url);
+                    image = image.or_else(|| self.share.cover());
+                    sent = links.said();
+                }
+                Err(why) => sent = format!("no share link: {why}"),
+            }
+        }
+        let activity = activity(&song, start_ms, &links, image);
 
-        // One retry: a kept connection may have died since the last update (Discord restarted, the
-        // pipe was closed), and that only shows when we use it.
+        // Retry a broken pipe once, without making another share.
         for attempt in 0..2 {
-            if self.conn.is_none() || self.conn_id != client_id {
-                match Conn::open(&client_id) {
-                    Ok(c) => {
-                        self.conn = Some(c);
-                        self.conn_id = client_id.clone();
-                    }
-                    Err(f) => return self.failed(f),
+            // The profile or sharing setting may have changed during network I/O.
+            if let Some(profile) = &profile {
+                if !switch_row("auto_share") || !share::current(&profile.id) {
+                    self.share = share::Kept::default();
+                    return self.clear();
                 }
             }
-            match self.conn.as_mut().expect("opened above").set_activity(activity.clone()) {
+            match self.conn.as_mut().expect("connected above").set_activity(Some(activity.clone())) {
                 Ok(()) => {
                     self.sent_at.push_back(now_ms());
                     self.pending = false;
-                    self.shown_start_ms = if activity.is_some() { start_ms } else { None };
-                    return match &self.song {
-                        Some(s) if activity.is_some() => status("st_showing", &[format!("{} – {}", s.artist, s.title), sent]),
-                        _ => status("st_idle", &[]),
-                    };
+                    self.shown_start_ms = Some(start_ms);
+                    return status("st_showing", &[format!("{} – {}", song.artist, song.title), sent]);
                 }
-                Err(Fail::Refused(why)) => return self.failed(Fail::Refused(why)),
-                Err(f) => {
+                Err(f @ Fail::Refused(_)) => return self.failed(f),
+                Err(f) if attempt == 1 => return self.failed(f),
+                Err(_) => {
                     self.conn = None;
-                    if attempt == 1 {
-                        self.failed(f);
+                    if let Err(f) = self.connect(&client_id) {
+                        return self.failed(f);
                     }
                 }
             }
         }
+    }
+
+    fn clear(&mut self) {
+        self.pending = false;
+        let Some(conn) = &mut self.conn else { return };
+        if self.shown_start_ms.take().is_some() {
+            if let Err(f) = conn.set_activity(None) {
+                return self.failed(f);
+            }
+            self.sent_at.push_back(now_ms());
+        }
+        status("st_idle", &[]);
     }
 
     /// the timer's check: sends again when Discord's progress bar no longer matches nori's position
@@ -183,13 +205,6 @@ impl Presence {
             }
         }
     }
-}
-
-/// the cover Discord shows: the song's own cover when it's already public (a streaming plugin's CDN),
-/// else your server's, through the song's share. None shows the app's "nori" art asset.
-fn cover_for(song: &Song, share: Option<&str>) -> Option<String> {
-    let server = || if song.external { None } else { share::cover(&song.id, share) };
-    song.cover.as_deref().and_then(public_cover).or_else(server)
 }
 
 fn now_ms() -> u64 {
@@ -365,7 +380,10 @@ impl Lifecycle for Presence {
         self.update();
     }
 
-    fn changed(&mut self, _row: String, _value: Value) {
+    fn changed(&mut self, row: String, value: Value) {
+        if row == "auto_share" && matches!(value, Value::Switch(false)) && !self.may_send() {
+            self.clear();
+        }
         self.update();
     }
 
@@ -380,11 +398,11 @@ impl Lifecycle for Presence {
 impl Hooks for Presence {
     fn on(&mut self, event: Event) {
         match event {
-            Event::SongChanged(song) => {
-                self.song = song;
-                self.update();
+            Event::ProfileOpened(_) => {
+                self.share = share::Kept::default();
+                self.clear();
             }
-            Event::PlaybackStarted | Event::PlaybackPaused => self.update(),
+            Event::SongChanged(_) | Event::PlaybackStarted | Event::PlaybackPaused => self.update(),
             Event::Timer(WATCH) => self.watch(),
             _ => {}
         }
@@ -401,10 +419,9 @@ const PIPES: &[&str] = &["discord-ipc-*"];
 const MANIFEST: Manifest = Manifest {
     net: NET,
     pipes: PIPES,
-    // Subsonic: createShare on your server, whose share page names the song's cover; with auto share on,
-    // its link also goes on your status.
+    // Auto share uses createShare for the song link and its cover.
     permissions: &[Permission::PlaybackRead, Permission::Subsonic],
-    hooks: &[Hook::PlaybackStarted, Hook::PlaybackPaused, Hook::SongChanged],
+    hooks: &[Hook::PlaybackStarted, Hook::PlaybackPaused, Hook::SongChanged, Hook::ProfileOpened],
     rows: &[
         Row::new("status", RowKind::Status),
         Row::choice("display", &["show_app", "show_artist", "show_song"], 1),
