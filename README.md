@@ -9,6 +9,7 @@ developer docs.
 
 | Plugin | What it adds | Extension points |
 |---|---|---|
+| `discord-presence` | Shows the song you're playing on your Discord profile, from the desktop app | `hooks`, `lifecycle` |
 | `dlna` | Plays on UPnP/DLNA receivers, speakers and TVs on your network | `hooks`, `lifecycle` |
 | `mix-tuning` | AutoMix's longest mix, tempo change and parts, past what its style sets | `lifecycle` (overrides) |
 | `moving-covers` | An album's moving cover from Apple Music, in the player | `slots` |
