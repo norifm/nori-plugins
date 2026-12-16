@@ -9,6 +9,8 @@ use nori_plugin_sdk::{cache, fetching, http, log, parts, store};
 /// nori's HTTP, the plugin's store and its log.
 pub(crate) trait Host {
     fn home_country(&self) -> Option<u32>;
+    fn home_filter(&self) -> Option<String>;
+    fn offer_filters(&self, filters: &[(String, String)]);
     fn fetch(&self, request: yt::Request) -> Result<yt::Response, Error>;
     /// [`Host::fetch`] on its way beside others polled with it.
     fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, Error>> + Send {
@@ -51,6 +53,14 @@ fn response(a: http::Response) -> yt::Response {
 const PLAYER: &str = "player-v1";
 
 impl Host for Nori {
+    fn home_filter(&self) -> Option<String> {
+        nori_plugin_sdk::home_filters::selected()
+    }
+
+    fn offer_filters(&self, filters: &[(String, String)]) {
+        nori_plugin_sdk::home_filters::offer(filters);
+    }
+
     fn home_country(&self) -> Option<u32> {
         match nori_plugin_sdk::rows::get(crate::HOME_COUNTRY) {
             Some(nori_plugin_sdk::types::Value::Choice(i)) => Some(i),

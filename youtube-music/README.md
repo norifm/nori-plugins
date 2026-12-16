@@ -24,6 +24,9 @@ Playlists you make in nori are private on YouTube Music.
 
 ## Recommendations on Home
 
+When YouTube Music offers moods or activities, choose one under **Listen now** to see
+its recommendations. Choose **All** to return to your usual Home.
+
 In the plugin's settings, choose **Recommendation country**. **Automatic** lets YouTube Music choose
 the country. If you travel, select your home country to keep getting recommendations from there.
 
