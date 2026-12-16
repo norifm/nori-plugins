@@ -532,6 +532,13 @@
       "id": "fm.nori.youtube-music",
       "versions": [
         {
+          "version": "0.13.0",
+          "api": 10,
+          "released": "2026-12-16",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/youtube-music-0.13.0/youtube-music-0.13.0.noriplugin",
+          "sha256": "41ae02adc4f6dd9cba97bde8ee2b4c7b29e7f486bad3c41de162081761d3d4ca"
+        },
+        {
           "version": "0.12.0",
           "api": 10,
           "released": "2026-12-13",
@@ -744,7 +751,7 @@
       ],
       "name": "YouTube Music",
       "about": "Search and play YouTube Music. Best effort: YouTube can stop it working at any time. Sign in with Google to see your own Home, your library and your likes.",
-      "source": "https://github.com/norifm/nori-plugins/tree/youtube-music-0.12.0/youtube-music",
+      "source": "https://github.com/norifm/nori-plugins/tree/youtube-music-0.13.0/youtube-music",
       "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/youtube-music/README.md",
       "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/youtube-music/icon.png",
       "points": [
@@ -752,6 +759,7 @@
       ],
       "imports": [
         "cache",
+        "home-filters",
         "http",
         "log",
         "parts",
