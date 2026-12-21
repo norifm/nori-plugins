@@ -7,7 +7,6 @@ body:
     attributes:
       label: Plugin
       options:
-        - DLNA
         - AutoMix tuning
         - Moving covers
         - Sony
@@ -21,7 +20,7 @@ body:
     attributes:
       label: Plugin version and nori version
       description: The plugin's version is on its page in nori.
-      placeholder: DLNA 0.3.0 on nori 1.3.1
+      placeholder: SoundCloud 0.8.0 on nori 1.3.7
     validations:
       required: true
   - type: input

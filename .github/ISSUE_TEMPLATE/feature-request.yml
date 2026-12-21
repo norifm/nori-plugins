@@ -8,7 +8,6 @@ body:
       label: Plugin
       options:
         - A new plugin
-        - DLNA
         - AutoMix tuning
         - Moving covers
         - Sony
