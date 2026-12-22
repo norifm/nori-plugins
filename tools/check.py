@@ -17,9 +17,11 @@ import pack
 root = pathlib.Path(__file__).resolve().parent.parent
 dist = root / "dist"
 
-# Legacy plugins derived from copyleft upstream projects that cannot be relicensed to MIT.
-LEGACY_LICENSES = {
+# Plugins with code from projects that can't be relicensed to MIT: a legacy one from a copyleft project, and one
+# with parts under Apache-2.0, whose NOTICE goes into its package.
+OTHER_LICENSES = {
     "soundcore": "GPL-3.0-or-later",
+    "usb-dac": "MIT AND Apache-2.0",
 }
 
 
@@ -60,7 +62,7 @@ def main():
         if manifest_dir.parent != root or manifest_dir.name != name:
             errors.append(f"{name}: package must live in directory '{name}/' (found '{manifest_dir.relative_to(root)}')")
 
-        expected_license = LEGACY_LICENSES.get(name, "MIT")
+        expected_license = OTHER_LICENSES.get(name, "MIT")
         actual_license = pkg.get("license")
         if actual_license != expected_license:
             errors.append(f"{name}: expected license '{expected_license}', got '{actual_license}'")
@@ -97,6 +99,10 @@ def main():
                 errors.append(f"{name}: {packed.name} is missing plugin.wasm")
                 continue
             wasm = zf.read("plugin.wasm")
+
+            for notice in ("NOTICE", *(f.name for f in manifest_dir.glob("LICENSE-*"))):
+                if (manifest_dir / notice).is_file() and notice not in zf.namelist():
+                    errors.append(f"{name}: {packed.name} is missing {notice}")
 
         try:
             plugin_id, wasm_version, *_ = pack.manifest(wasm)

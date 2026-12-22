@@ -1,0 +1,37 @@
+USB DAC equalizer, a plugin for nori
+Copyright (c) 2026 nori contributors
+
+The plugin's own code is under the MIT License (LICENSE in the repository's root). The parts below are
+under the licenses of their authors.
+
+Contour (https://github.com/Chronosauros/contour)
+  Copyright 2026 Chronosaur
+  Licensed under the Apache License, Version 2.0 (LICENSE-APACHE).
+
+  Taken and changed: the WalkPlay and FiiO report layouts and device records (src/walkplay.rs, src/fiio.rs
+  and src/devices.rs, from research/protocol, devices/*.json and FiioCodec.kt) are ported to Rust, only read
+  the active curve and leave out what nori doesn't use. The FiiO KA15's save sequence (src/ka15.rs, from
+  FiioCodec.kt) is ported to Rust and narrowed to USER1. The bench captures (captures/, from
+  android/core/src/test/resources/bench/proven and research/protocol) have their comments and spaces removed.
+
+  Contour's own notice:
+
+    Contour
+    Copyright 2026 Chronosaur
+
+    Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+    This product includes the WalkPlay HID PEQ protocol and the biquad coefficient maths ported from
+    devicePEQ (https://github.com/jeromeof/devicePEQ), commit 0617f382e76629792a5933e6933e4b396a756a93,
+    Copyright 2024 Jerome O'Flaherty, licensed under the 0BSD licence
+    (research/protocol/devicepeq-ref/LICENSE-devicePEQ.txt).
+
+    CrinEar, Protocol Micro, WalkPlay, Moondrop and all other product names are trademarks of their owners.
+    Contour is unofficial and not affiliated with or endorsed by any of them.
+
+devicePEQ (https://github.com/jeromeof/devicePEQ), which Contour's WalkPlay protocol comes from
+  Copyright 2024 Jerome O'Flaherty
+  Licensed under the Zero-Clause BSD license (LICENSE-0BSD).
+
+FiiO, JadeAudio, CrinEar, TRN, TANCHJIM, Moondrop, AFUL, WalkPlay and all other product names are trademarks
+of their owners. This plugin is unofficial and not affiliated with or endorsed by any of them, nor by Contour.

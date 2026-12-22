@@ -496,8 +496,8 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "nori-plugin-sdk"
-version = "1.3.6-beta.2"
-source = "git+https://github.com/norifm/nori#c4effeb3d2ed74441c6ac3d02bacb0148764d59e"
+version = "1.3.7"
+source = "git+https://github.com/norifm/nori#96aa1419d1d6e31c073b872bdae781f5f66bb518"
 dependencies = [
  "wit-bindgen",
  "wit-parser",
@@ -1143,6 +1143,14 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+]
+
+[[package]]
+name = "usb-dac"
+version = "0.1.0"
+dependencies = [
+ "nori-plugin-sdk",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,2 @@
+name = "USB DAC equalizer"
+about = "Read the equalizer stored in your USB DAC, and run nori’s on it."

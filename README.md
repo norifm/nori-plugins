@@ -16,6 +16,7 @@ developer docs.
 | `sony` | Battery, noise control and settings for Sony headphones | `device-control`, `hooks`, `lifecycle` |
 | `soundcloud` | SoundCloud as a kind of profile | `provider` |
 | `soundcore` | Battery, noise control and settings for Soundcore headphones | `device-control`, `hooks`, `lifecycle` |
+| `usb-dac` | The equalizer stored in USB DACs, in nori's Equalizer | `onboard-eq` |
 | `youtube-music` | YouTube Music as a kind of profile | `provider` |
 
 Each plugin's `README.md` is what listeners read on its page in nori.

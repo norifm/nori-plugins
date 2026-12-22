@@ -1,0 +1,16 @@
+[package]
+name = "usb-dac"
+version = "0.1.0"
+edition.workspace = true
+# The protocols and captures come from Contour (Apache-2.0); see NOTICE.
+license = "MIT AND Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nori-plugin-sdk.workspace = true
+
+[dev-dependencies]
+# Contour's saves give each curve as JSON.
+serde_json = "1"

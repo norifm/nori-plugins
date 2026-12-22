@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds plugins for wasm32-wasip2 and packs each as dist/<name>-<version>.noriplugin (its plugin.wasm, its
-strings/, and its icon.png and README.md if it has them); the version is the one the SDK's plugin! wrote into the wasm.
+strings/, and its icon.png, README.md, NOTICE and LICENSE-* files if it has them); the version is the one the SDK's plugin! wrote into the wasm.
 
     tools/pack.py [name ...]             every plugin, or those named
     tools/pack.py name --release         and adds that version to index.json, the repo nori reads, at
@@ -129,7 +129,7 @@ REPO = "https://github.com/norifm/nori-plugins"
 # nori's `section::CATEGORIES`, in the order the SDK writes them.
 CATEGORIES = ["service", "device", "playback", "other"]
 # nori's `POINTS`, in the order of its manifest's bits.
-POINTS = ["lifecycle", "hooks", "provider", "sound-stage", "preparation", "automix", "deciders", "slots", "device-control", "lyrics", "scrobbler"]
+POINTS = ["lifecycle", "hooks", "provider", "sound-stage", "preparation", "automix", "deciders", "slots", "device-control", "lyrics", "scrobbler", "notification", "onboard-eq"]
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -161,6 +161,8 @@ def main():
         out = dist / f"{name}-{version}.noriplugin"
         files = [("plugin.wasm", wasm)] + [(f"strings/{s.name}", s.read_bytes()) for s in sorted((root / name / "strings").glob("*.toml"))]
         files += [(extra, (root / name / extra).read_bytes()) for extra in ("icon.png", "README.md") if (root / name / extra).exists()]
+        # What the licenses of code taken from elsewhere ask to go with every copy.
+        files += [(f.name, f.read_bytes()) for f in sorted((root / name).glob("NOTICE")) + sorted((root / name).glob("LICENSE-*"))]
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for path, data in files:
                 # A fixed date: the same files pack to the same bytes, and the same sha256.
