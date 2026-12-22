@@ -455,6 +455,31 @@
       "category": "device"
     },
     {
+      "id": "fm.nori.usb-dac",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "api": 10,
+          "released": "2026-12-22",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/usb-dac-0.1.0/usb-dac-0.1.0.noriplugin",
+          "sha256": "37e525a6b71b750a5b75d0cf0cf188bb036609e747030e8de783d268fac00f0b"
+        }
+      ],
+      "name": "USB DAC equalizer",
+      "about": "Read the equalizer stored in your USB DAC, and run nori\u2019s on it.",
+      "source": "https://github.com/norifm/nori-plugins/tree/usb-dac-0.1.0/usb-dac",
+      "points": [],
+      "imports": [
+        "session",
+        "types",
+        "usb-hid"
+      ],
+      "net": [],
+      "category": "device",
+      "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/usb-dac/README.md",
+      "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/usb-dac/icon.png"
+    },
+    {
       "id": "fm.nori.youtube-music",
       "versions": [
         {
