@@ -547,16 +547,25 @@ fn premium_streams_stay_with_their_channel_and_account() {
     }
 }
 
+/// The channel list of an account on Premium Lite.
+fn premium_lite() -> yt::Response {
+    let mut list: serde_json::Value = serde_json::from_str(&fixture("accounts_list")).unwrap();
+    let rows = list.pointer_mut("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").unwrap();
+    rows[1]["accountItemRenderer"]["unlimitedStatus"] = serde_json::json!([{"simpleText":"Premium Lite"}]);
+    response(list.to_string())
+}
+
+/// The account's own audio, as YouTube Music's player says it.
+fn own_audio() -> yt::Response {
+    response(r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"2000","adaptiveFormats":[{"itag":251,"url":"https://r.googlevideo.com/own","mimeType":"audio/webm; codecs=\"opus\"","contentLength":"1000"}]}}"#)
+}
+
 /// YouTube takes the signed-out player for a bot: the account's own audio plays, on Premium Lite too, and
 /// the next song goes to the account at once.
 #[test]
 fn a_bot_check_plays_through_the_account() {
-    let mut list: serde_json::Value = serde_json::from_str(&fixture("accounts_list")).unwrap();
-    let rows = list.pointer_mut("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").unwrap();
-    rows[1]["accountItemRenderer"]["unlimitedStatus"] = serde_json::json!([{"simpleText":"Premium Lite"}]);
     let bot = || response(r#"{"responseContext":{"visitorData":"V"},"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#);
-    let own = || response(r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"2000","adaptiveFormats":[{"itag":251,"url":"https://r.googlevideo.com/own","mimeType":"audio/webm; codecs=\"opus\"","contentLength":"1000"}]}}"#);
-    let mut yt = signed_in(0, vec![response(list.to_string()), bot(), bot(), own(), own()]);
+    let mut yt = signed_in(0, vec![premium_lite(), bot(), bot(), own_audio(), own_audio()]);
     for id in ["yt-a", "yt-b"] {
         assert_eq!(yt.source(id.into(), None, StreamUse::Playback).unwrap().url, "https://r.googlevideo.com/own");
     }
@@ -567,6 +576,22 @@ fn a_bot_check_plays_through_the_account() {
     let mut out = signed_in(0, vec![bot(), bot()]);
     out.sign_out();
     assert!(out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().detail.contains("not a bot"));
+}
+
+/// Some videos are "not available" to visitors only: the account plays them, and the next song asks as a
+/// visitor again.
+#[test]
+fn a_video_refused_to_visitors_plays_through_the_account() {
+    let refused = || response(r#"{"responseContext":{"visitorData":"V"},"playabilityStatus":{"status":"UNPLAYABLE","reason":"This video is not available"}}"#);
+    let mut yt = signed_in(0, vec![premium_lite(), refused(), own_audio(), refused(), own_audio()]);
+    for id in ["yt-a", "yt-b"] {
+        assert_eq!(yt.source(id.into(), None, StreamUse::Playback).unwrap().url, "https://r.googlevideo.com/own");
+    }
+    assert_eq!((1..5).map(|i| header(&yt, i, "Cookie").is_some()).collect::<Vec<_>>(), [false, true, false, true]);
+
+    let mut out = signed_in(0, vec![refused()]);
+    out.sign_out();
+    assert!(out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().detail.contains("not available"));
 }
 
 #[test]

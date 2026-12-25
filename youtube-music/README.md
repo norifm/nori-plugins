@@ -37,8 +37,8 @@ The choice applies to all YouTube Music profiles on this device. YouTube Music c
 With YouTube Music Premium, nori tries higher quality Opus first, then AAC. If YouTube offers neither
 for a song, nori uses standard audio. You get standard audio with Premium Lite or when signed out.
 
-If YouTube asks to "confirm you're not a bot", sign in. Songs then play through your account, with or
-without Premium.
+If YouTube asks to "confirm you're not a bot", or says a video is not available, sign in. What YouTube
+refuses to visitors then plays through your account, with or without Premium.
 
 Downloads use the same quality as playback. Higher quality uses more data and storage.
 The quality limits in nori do not apply to YouTube Music.

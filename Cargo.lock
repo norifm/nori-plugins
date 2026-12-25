@@ -430,7 +430,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music#c54e6a87ddd07c6f89b25b44432c46db07d533ec"
+source = "git+https://github.com/filipton/innertube-music#2a8d836ca4da271c12dc6ac23c8df1cc029b33bb"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-music"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "innertube-music",
  "nori-plugin-sdk",
