@@ -37,13 +37,16 @@ The choice applies to all YouTube Music profiles on this device. YouTube Music c
 With YouTube Music Premium, nori tries higher quality Opus first, then AAC. If YouTube offers neither
 for a song, nori uses standard audio. You get standard audio with Premium Lite or when signed out.
 
+If YouTube asks to "confirm you're not a bot", sign in. Songs then play through your account, with or
+without Premium.
+
 Downloads use the same quality as playback. Higher quality uses more data and storage.
 The quality limits in nori do not apply to YouTube Music.
 
 ## What it sends
 
 nori sends your searches and what you open and play to YouTube. When you sign in, nori keeps your
-session cookies on this device and uses them for account requests and Premium audio. Songs you play
+session cookies on this device and uses them for account requests, Premium audio and playback when YouTube blocks signed-out listening. Songs you play
 go into your YouTube history and influence your recommendations.
 
 ## Good to know
@@ -52,4 +55,5 @@ go into your YouTube history and influence your recommendations.
 - nori fetches the next song ahead, in full.
 - Live videos are left out.
 - Albums, Artists and Songs show the first page of each.
-- Signing in through a plugin may be against YouTube Music's terms. Music still plays without signing in.
+- Signing in through a plugin may be against YouTube Music's terms. Music still plays without signing in,
+  unless YouTube blocks your network.

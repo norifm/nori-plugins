@@ -547,6 +547,28 @@ fn premium_streams_stay_with_their_channel_and_account() {
     }
 }
 
+/// YouTube takes the signed-out player for a bot: the account's own audio plays, on Premium Lite too, and
+/// the next song goes to the account at once.
+#[test]
+fn a_bot_check_plays_through_the_account() {
+    let mut list: serde_json::Value = serde_json::from_str(&fixture("accounts_list")).unwrap();
+    let rows = list.pointer_mut("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").unwrap();
+    rows[1]["accountItemRenderer"]["unlimitedStatus"] = serde_json::json!([{"simpleText":"Premium Lite"}]);
+    let bot = || response(r#"{"responseContext":{"visitorData":"V"},"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#);
+    let own = || response(r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"2000","adaptiveFormats":[{"itag":251,"url":"https://r.googlevideo.com/own","mimeType":"audio/webm; codecs=\"opus\"","contentLength":"1000"}]}}"#);
+    let mut yt = signed_in(0, vec![response(list.to_string()), bot(), bot(), own(), own()]);
+    for id in ["yt-a", "yt-b"] {
+        assert_eq!(yt.source(id.into(), None, StreamUse::Playback).unwrap().url, "https://r.googlevideo.com/own");
+    }
+    assert_eq!(asked(&yt), 5);
+    assert!(header(&yt, 1, "Cookie").is_none() && header(&yt, 2, "Cookie").is_none());
+    assert!(header(&yt, 3, "Cookie").is_some() && header(&yt, 4, "Cookie").is_some());
+
+    let mut out = signed_in(0, vec![bot(), bot()]);
+    out.sign_out();
+    assert!(out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().detail.contains("not a bot"));
+}
+
 #[test]
 fn premium_expired_session_still_plays_standard() {
     let mut yt = signed_in(yt::auth::ROTATE_EVERY.as_secs(), vec![answer(401, "", &[]), answer(200, "player", &[])]);
