@@ -18,7 +18,7 @@ struct Fake {
     asked: Mutex<Vec<yt::Request>>,
     store: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Each playlist part shown: its songs, and how many requests were asked by then.
-    shown: Mutex<Vec<(usize, usize)>>,
+    shown: Mutex<Vec<(Vec<String>, usize)>>,
 }
 
 impl Host for Fake {
@@ -74,7 +74,7 @@ impl Host for Fake {
     }
 
     fn show_playlist(&self, page: &PlaylistPage) {
-        self.shown.lock().unwrap().push((page.songs.len(), self.asked.lock().unwrap().len()));
+        self.shown.lock().unwrap().push((page.songs.iter().map(|s| s.id.clone()).collect(), self.asked.lock().unwrap().len()));
     }
 }
 
@@ -197,6 +197,8 @@ fn a_song_does_not_load_a_radio_station() {
     let Page::OneSong(Some(s)) = yt.read(Request::Song("yt-hHZ4ej144rc".into())).unwrap() else { panic!() };
     assert_eq!(s.id, "yt-hHZ4ej144rc");
     assert!(s.duration > 0);
+    let Page::OneSong(Some(again)) = yt.read(Request::Song(s.id.clone())).unwrap() else { panic!() };
+    same(&again, &s);
     assert_eq!(asked(&yt), 1);
     assert!(yt.host.asked.lock().unwrap()[0].url.contains("/music/get_queue?"));
 }
@@ -369,6 +371,39 @@ fn an_album_page_counts_its_songs() {
     assert_eq!((v.album.name.as_str(), v.songs.len(), v.album.song_count, v.album.duration), ("Random Access Memories", 3, 3, 276 + 323 + 545));
     assert!(matches!(yt.read(Request::Album("al-1".into())), Err(Error { kind: ErrorKind::Parse, .. })));
     assert_eq!(asked(&yt), 1);
+}
+
+#[test]
+fn an_album_answers_song_lookups_until_the_profile_changes() {
+    let mut yt = youtube(vec![answer(200, "album", &[])]);
+    let Page::Album(page) = yt.read(Request::Album("yt-MPREb_K8qWMWVqXGi".into())).unwrap() else { panic!() };
+    let track = &page.songs[0];
+    let request = || Request::Song(track.id.clone());
+    let Page::OneSong(Some(found)) = yt.read(request()).unwrap() else { panic!() };
+    same(&found, track);
+    assert_eq!(asked(&yt), 1);
+    let at = yt.open.recent.tracks.back().unwrap().0;
+    assert!(yt.open.recent.song(raw(&track.id).unwrap(), at + RECENT).is_none());
+    yt.open(profile("other"));
+    assert!(yt.read(request()).is_err());
+    assert_eq!(asked(&yt), 2);
+}
+
+#[test]
+fn edits_and_channel_changes_forget_recent_tracks() {
+    let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[]), answer(200, "album", &[]), answer(200, "", &[]), answer(200, "album", &[])]);
+    listed(&mut yt);
+    let album = || Request::Album("yt-MPREb_K8qWMWVqXGi".into());
+    let Page::Album(page) = yt.read(album()).unwrap() else { panic!() };
+    let id = &page.songs[0].id;
+    let known = |yt: &YouTube<Fake>| yt.open.recent.song(raw(id).unwrap(), Instant::now()).is_some();
+    assert!(known(&yt));
+    yt.write(Change::Star((StarKind::Song, id.clone(), true))).unwrap();
+    assert!(!known(&yt));
+    yt.read(album()).unwrap();
+    assert!(known(&yt));
+    yt.choose_identity(1).unwrap();
+    assert!(!known(&yt));
 }
 
 /// The artist page's about part: its biography, its picture at 800 px and similar artists.
@@ -787,10 +822,14 @@ fn a_long_playlist_shows_each_page_as_it_comes() {
     let second = continued("playlist_more", "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems", "THIRD");
     let mut yt = opened(BTreeMap::new(), vec![first, second, answer(200, "playlist_more", &[])]);
     let Page::Playlist(whole) = yt.read(Request::Playlist("yt-VLx".into())).unwrap() else { panic!() };
-    let shown = yt.host.shown.lock().unwrap().clone();
-    let [(one, asked_one), (two, asked_two)] = shown[..] else { panic!("{shown:?}") };
-    assert_eq!((asked_one, asked_two), (1, 2), "each before the next page was asked");
-    assert!(0 < one && one < two && two < whole.songs.len(), "{one}, {two} of {}", whole.songs.len());
+    let shown = yt.host.shown.lock().unwrap();
+    let [(one, 1), (two, 2)] = shown.as_slice() else { panic!("{shown:?}") };
+    let ids: Vec<_> = whole.songs.into_iter().map(|s| s.id).collect();
+    assert!(!one.is_empty() && one.len() < two.len() && two.len() < ids.len());
+    assert_eq!(one, &ids[..one.len()]);
+    assert_eq!(two, &ids[..two.len()]);
+    // Pages two and three repeat the same videos. Both copies keep their positions.
+    assert_eq!(ids[one.len()..two.len()], ids[two.len()..]);
 }
 
 /// Playlists saved on youtube.com, which YouTube Music's library leaves out, are listed after its own,
@@ -1142,6 +1181,7 @@ fn the_picture_is_the_channel_served() {
     let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[])]);
     let picture = |p: &str| Some(format!("https://yt3.ggpht.com/{p}=w{{size}}-h{{size}}-p-l90-rj"));
     assert_eq!(yt.account_picture(), picture("ada"));
+    assert_eq!(yt.account_id().as_deref(), Some("100000000000000000002"));
     yt.choose_identity(1).unwrap();
     assert_eq!(yt.account_picture(), picture("covers"));
     assert_eq!(urls(&yt), ["https://www.youtube.com/youtubei/v1/account/accounts_list"]);
@@ -1222,10 +1262,60 @@ fn the_account_is_named_by_its_id_once_asked() {
     let mut yt = signed_in(30, vec![answer(200, "accounts_list", &[])]);
     assert_eq!(yt.account_id().as_deref(), Some("100000000000000000002"));
     assert_eq!(yt.account_id().as_deref(), Some("100000000000000000002"), "kept");
+    assert!(yt.account_picture().is_some());
     assert_eq!(urls(&yt), ["https://www.youtube.com/youtubei/v1/account/accounts_list"]);
     let store = yt.host.store.lock().unwrap().clone();
     assert_eq!(opened(store, Vec::new()).account_id().as_deref(), Some("100000000000000000002"), "kept with the session");
     let mut out = youtube(vec![answer(200, "accounts_list", &[])]);
     assert_eq!(out.account_id(), None);
     assert!(urls(&out).is_empty());
+}
+
+/// Favorites and the three library lists ask for the same metadata. Only Favorites needs liked songs.
+#[test]
+fn the_library_and_favorites_share_each_list_once_in_either_order() {
+    let sections = || ["library_albums", "library_artists", "library_playlists", "youtube_library_playlists"];
+    let albums = || Request::Albums((AlbumSort::Newest, 60, 0));
+    for favorites_first in [true, false] {
+        let mut replies = sections().to_vec();
+        replies.insert(if favorites_first { 0 } else { 4 }, "playlist");
+        replies.extend(["library_albums", ""]);
+        let mut yt = signed_in(30, replies.into_iter().map(|name| answer(200, name, &[])).collect());
+        let mut reads = vec![albums(), Request::Artists, Request::Playlists];
+        reads.insert(if favorites_first { 0 } else { 3 }, Request::Starred);
+        for read in reads {
+            match yt.read(read).unwrap() {
+                Page::Albums(v) => assert_eq!(v.len(), 2),
+                Page::Artists(v) => assert_eq!(v.len(), 2),
+                Page::Playlists(v) => assert!(v.len() == 5 && v.iter().any(|p| p.owner.is_none())),
+                Page::Found(v) => assert_eq!((v.songs.len(), v.albums.len(), v.artists.len(), v.playlists.len()), (3, 2, 2, 3)),
+                _ => panic!(),
+            }
+        }
+        assert_eq!(asked(&yt), 5, "favorites first: {favorites_first}");
+        assert!(matches!(yt.read(albums()), Ok(Page::Albums(v)) if v.len() == 2));
+        assert!(matches!(yt.read(albums()), Ok(Page::Albums(v)) if v.is_empty()));
+        assert_eq!(asked(&yt), 7, "an explicit refresh always asks again");
+    }
+}
+
+#[test]
+fn the_library_retries_failed_playlists_and_forgets_lists_after_edits_and_channel_changes() {
+    for switch_channel in [false, true] {
+        let mut yt = signed_in(30, vec![
+            answer(200, "playlist", &[]), answer(200, "library_albums", &[]), answer(200, "library_artists", &[]),
+            answer(500, "", &[]), nothing_added(), answer(200, "library_playlists", &[]), nothing_added(),
+            answer(200, if switch_channel { "accounts_list" } else { "" }, &[]), answer(200, "", &[]),
+        ]);
+        assert!(matches!(yt.read(Request::Starred), Ok(Page::Found(v)) if v.playlists.is_empty() && v.artists.len() == 2));
+        assert!(matches!(yt.read(Request::Playlists), Ok(Page::Playlists(v)) if v.len() == 2));
+        if switch_channel {
+            yt.identities().unwrap();
+            yt.choose_identity(1).unwrap();
+        } else {
+            yt.write(Change::Star((StarKind::Song, "yt-v1".into(), true))).unwrap();
+        }
+        assert!(matches!(yt.read(Request::Artists), Ok(Page::Artists(v)) if v.is_empty()));
+        assert_eq!(asked(&yt), 9);
+    }
 }
