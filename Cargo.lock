@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "soundcloud"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "nori-plugin-sdk",
  "serde",
