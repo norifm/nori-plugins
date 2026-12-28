@@ -580,9 +580,11 @@ fn a_bot_check_plays_through_the_account() {
     assert!(header(&yt, 1, "Cookie").is_none() && header(&yt, 2, "Cookie").is_none());
     assert!(header(&yt, 3, "Cookie").is_some() && header(&yt, 4, "Cookie").is_some());
 
-    let mut out = signed_in(0, vec![bot(), bot()]);
+    let mut out = signed_in(0, vec![bot(), bot(), answer(403, "", &[])]);
     out.sign_out();
-    assert!(out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().detail.contains("not a bot"));
+    let refused = out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err();
+    assert!(refused.kind == ErrorKind::Unauthorized && refused.detail.contains("not a bot"), "an account would play it");
+    assert_eq!(out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().kind, ErrorKind::Refused, "an account may not help");
 }
 
 /// Some videos are "not available" to visitors only: the account plays them, and the next song asks as a

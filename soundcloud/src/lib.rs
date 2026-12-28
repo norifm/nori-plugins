@@ -627,14 +627,17 @@ impl<H: Host> Provider for SoundCloud<H> {
         if let StreamUse::Download(_) = use_ {
             return Err(error(ErrorKind::Unsupported, "SoundCloud's songs are not downloaded"));
         }
-        let track: Track = self.ask(format!("/tracks/{}", id_of(&id, 't')?))?;
+        // Signed out, a refusal is of the client id: an account changes nothing.
+        let signed_in = self.signed_in().is_some();
+        let refused = |e: Error| if e.kind == ErrorKind::Unauthorized && !signed_in { Error { kind: ErrorKind::Refused, ..e } } else { e };
+        let track: Track = self.ask(format!("/tracks/{}", id_of(&id, 't')?)).map_err(refused)?;
         let authorization = track.track_authorization.as_deref().unwrap_or_default();
         let mut gone = error(ErrorKind::Refused, "SoundCloud plays only a preview of it");
         for transcoding in track.playable() {
             match self.ask::<Located>(format!("{}?track_authorization={authorization}", transcoding.url)) {
                 Ok(located) => return Ok(StreamSource { url: located.url, length: None, part: None }),
                 Err(e) if e.kind == ErrorKind::NotFound => gone = e,
-                Err(e) => return Err(e),
+                Err(e) => return Err(refused(e)),
             }
         }
         Err(gone)

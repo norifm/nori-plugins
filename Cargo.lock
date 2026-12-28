@@ -338,7 +338,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music#e41cbf5da981f167a92a4d0e679c7f69070c21e2"
+source = "git+https://github.com/filipton/innertube-music#1a05065fa0caa6bd72530dab767f56f52f802e90"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "soundcloud"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "nori-plugin-sdk",
  "serde",
