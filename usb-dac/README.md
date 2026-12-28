@@ -38,8 +38,6 @@ modes are read-only. Windows lacks the input control reads required by some cabl
 access to the HID device with a [udev rule](https://github.com/norifm/nori/blob/master/docs/developers/plugin-host.md#let-a-linux-user-open-a-dac).
 The Flatpak sandbox blocks access. The plugin works offline and uses USB only.
 
-Tests use recorded reports and simulated hardware. Physical testing of this plugin is still pending.
-
 ## Credits
 
 The device records, protocols and captures come from [Contour](https://github.com/Chronosauros/contour)
