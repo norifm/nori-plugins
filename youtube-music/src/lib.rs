@@ -382,12 +382,18 @@ impl Written {
     }
 }
 
-/// One browse of artist `id` answers both [`Request::Artist`] and [`Request::ArtistAbout`]: the half not
-/// asked for yet, kept from `at` for [`ARTIST_HALF`].
+/// One browse of artist `id` answers both [`Request::Artist`] and [`Request::ArtistAbout`]: what the one not
+/// asked for yet needs, kept from `at` for [`ARTIST_HALF`].
 struct ArtistHalf {
     id: String,
-    page: Page,
+    rest: Rest,
     at: Instant,
+}
+
+enum Rest {
+    About(ArtistAbout),
+    /// The page goes on from the browse its about part came with.
+    Page(yt::ArtistOverview),
 }
 
 /// How long the other half of an artist's page answers its read.
@@ -401,26 +407,46 @@ struct YouTube<H = Nori> {
 }
 
 impl<H: Host + Sync> YouTube<H> {
-    /// Artist `id`'s page, or its about part when `about`: the half kept from the browse that answered
-    /// the other, else browsed, the other half kept.
-    fn artist(&mut self, id: &str, about: bool) -> Result<Page, Error> {
-        let now = Instant::now();
-        if let Some(k) = self.open.artist.take() {
-            if k.id == id && now.duration_since(k.at) < ARTIST_HALF && matches!(k.page, Page::About(_)) == about {
-                return Ok(k.page);
-            }
-        }
-        let r = block(self.open.api.artist_with_channel(&Wire(&self.host), raw(id)?));
-        let (mut p, channel) = self.after(r)?;
+    /// What is kept of artist `id`'s browse, once: read again, the artist is asked anew.
+    fn artist_kept(&mut self, id: &str) -> Option<Rest> {
+        self.open.artist.take().filter(|k| k.id == id && k.at.elapsed() < ARTIST_HALF).map(|k| k.rest)
+    }
+
+    fn artist_browsed(&mut self, id: &str) -> Result<yt::ArtistOverview, Error> {
+        let overview = block(self.open.api.artist_overview(&Wire(&self.host), raw(id)?));
+        self.after(overview)
+    }
+
+    /// Artist `id`'s page. Its first releases and songs show while the rest are on their way.
+    fn artist(&mut self, id: &str) -> Result<ArtistPage, Error> {
+        let at = Instant::now();
+        let overview = match self.artist_kept(id) {
+            Some(Rest::Page(overview)) => overview,
+            _ => self.artist_browsed(id)?,
+        };
+        let part = |p: &yt::ArtistPage| self.host.show_artist(artist_page(p.clone()).0);
+        let pages = block(self.open.api.artist_in_parts(&Wire(&self.host), &overview, part));
+        let (mut p, channel) = self.after(Ok(pages))?;
         // The videos of the artist's own channel are the artist's too; unfound, the page goes without them.
         if let Some(channel) = channel {
             let videos: Vec<yt::Song> = channel.top_songs.into_iter().filter(|v| !p.top_songs.iter().any(|s| s.video_id == v.video_id)).collect();
             p.top_songs.extend(videos);
         }
-        let (page, info) = artist_page(p);
-        let (asked, other) = if about { (Page::About(info), Page::Artist(page)) } else { (Page::Artist(page), Page::About(info)) };
-        self.open.artist = Some(ArtistHalf { id: id.to_string(), page: other, at: now });
-        Ok(asked)
+        let (page, about) = artist_page(p);
+        self.open.artist = Some(ArtistHalf { id: id.to_string(), rest: Rest::About(about), at });
+        Ok(page)
+    }
+
+    /// Artist `id`'s about part, which waits for no more than the browse.
+    fn artist_about(&mut self, id: &str) -> Result<ArtistAbout, Error> {
+        let at = Instant::now();
+        if let Some(Rest::About(about)) = self.artist_kept(id) {
+            return Ok(about);
+        }
+        let overview = self.artist_browsed(id)?;
+        let about = artist_page(overview.page().clone()).1;
+        self.open.artist = Some(ArtistHalf { id: id.to_string(), rest: Rest::Page(overview), at });
+        Ok(about)
     }
 
     fn search(&mut self, query: &str, songs: u32, albums: u32, artists: u32) -> Result<yt::SearchResults, Error> {
@@ -520,8 +546,8 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 Page::Found(found(r, songs, albums, artists))
             }
             Request::Album(id) => Page::Album(album_page(self.after(block(api.album(t, raw(&id)?)))?)),
-            Request::Artist(id) => self.artist(&id, false)?,
-            Request::ArtistAbout(id) => self.artist(&id, true)?,
+            Request::Artist(id) => Page::Artist(self.artist(&id)?),
+            Request::ArtistAbout(id) => Page::About(self.artist_about(&id)?),
             // A long playlist comes a page per request, one after another: what came shows meanwhile.
             Request::Playlist(id) => {
                 let art = self.open.card_art.get(raw(&id)?).cloned();

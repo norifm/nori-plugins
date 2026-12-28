@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use innertube_music as yt;
-use nori_plugin_sdk::types::{Error, Found, Header, PlaylistPage};
+use nori_plugin_sdk::types::{ArtistPage, Error, Found, Header, PlaylistPage};
 use nori_plugin_sdk::{cache, fetching, http, log, parts, store};
 
 /// nori's HTTP, the plugin's store and its log.
@@ -25,6 +25,8 @@ pub(crate) trait Host {
     fn show_search(&self, matches: &Found);
     /// The playlist read now, as far as it is known, shown before the whole comes.
     fn show_playlist(&self, page: &PlaylistPage);
+    /// The artist read now, as [`Host::show_playlist`].
+    fn show_artist(&self, page: ArtistPage);
 }
 
 /// The host's imports.
@@ -116,6 +118,11 @@ impl Host for Nori {
 
     fn show_playlist(&self, page: &PlaylistPage) {
         parts::show_playlist(page)
+    }
+
+    /// Shown as a search's matches: a nori that takes an artist's page so reads it, an older one drops it.
+    fn show_artist(&self, page: ArtistPage) {
+        parts::show_search(&Found { artists: vec![page.artist], albums: page.albums, songs: page.top_songs, playlists: Vec::new() })
     }
 }
 
