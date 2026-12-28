@@ -69,6 +69,10 @@ impl Host for Fake {
         panic!("a synchronous search finishes before suggestions")
     }
 
+    fn show_artist(&self, _: ArtistPage) {
+        panic!("answered at once, an artist's page comes whole")
+    }
+
     fn show_playlist(&self, page: &PlaylistPage) {
         self.shown.lock().unwrap().push((page.songs.len(), self.asked.lock().unwrap().len()));
     }
