@@ -1,6 +1,6 @@
 [package]
 name = "usb-dac"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 # The protocols and captures come from Contour (Apache-2.0); see NOTICE.
 license = "MIT AND Apache-2.0"

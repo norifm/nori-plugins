@@ -1,139 +1,282 @@
-//! WalkPlay's HID protocol, which several makers' DACs speak: report 0x4b, a read asks with 0x80 and is
-//! answered in the same layout. Only reads are here.
+//! WalkPlay EQ. The report tag comes from the DAC, even for models with only
+//! one user bank. Contour's WalkPlayWire and model records describe the variants.
 
-use nori_plugin_sdk::onboard_eq::{Band, BandKind};
+mod biquad;
+mod curve;
+pub mod settings;
+#[cfg(test)]
+mod tests;
 
-use crate::{curve, shelf, Active};
+pub(crate) use biquad::{normalized, q30};
+use crate::{devices::Device, Active, Link};
+use nori_plugin_sdk::onboard_eq::{Band, BandKind, Curve, Saving};
+use nori_plugin_sdk::UsbFilter;
 
-const REPORT: usize = 64;
+type Report = [u8; 64];
 
-/// What differs between the models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Quirks {
-    /// A shelf's width is a slope, and it has low shelves only.
-    slopes: bool,
-    /// The pre-amp's reply says nothing of itself in its fourth and fifth bytes.
-    bare_preamp: bool,
-    /// A shelf's gain is stored halved.
-    half_shelves: bool,
-    /// Its one bank is 0: any other is a misread.
-    bank_0: bool,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Dialect {
+    Micro, Echo, Scheme11, Scheme16, Max, Space, Trn, Ember, Keyx, Tp65, Octave,
 }
 
-impl Quirks {
-    pub const MAX: Quirks = Quirks { slopes: false, bare_preamp: false, half_shelves: false, bank_0: false };
-    pub const ECHO_A: Quirks = Quirks { slopes: true, ..Quirks::MAX };
-    pub const MICRO: Quirks = Quirks { bank_0: true, ..Quirks::ECHO_A };
-    pub const BLACK_PEARL: Quirks = Quirks { bare_preamp: true, ..Quirks::MAX };
-    pub const EMBER_01: Quirks = Quirks { half_shelves: true, ..Quirks::BLACK_PEARL };
-}
-
-/// How the reports that read start.
-pub const READS: &[&str] = &["4b 80 09", "4b 80 03"];
-
-/// The reports that read the active curve: each band's, then the pre-amp's.
-pub fn reads(bands: u8) -> Vec<Vec<u8>> {
-    let ask = |what: u8, band: u8| {
-        let mut r = vec![0; REPORT];
-        (r[0], r[1], r[2], r[5]) = (0x4b, 0x80, what, band);
-        r
-    };
-    (0..bands).map(|n| ask(9, n)).chain([ask(3, 0)]).collect()
-}
-
-/// The curve in `replies` to [`reads`].
-pub fn active(q: Quirks, bands: u8, replies: &[Vec<u8>]) -> Option<Active> {
-    let (preamp, held) = replies.split_last()?;
-    if held.len() != bands as usize || replies.iter().any(|r| r.len() != REPORT) {
-        return None;
-    }
-    let preamp_db = preamp[5] as i8 as f32;
-    if preamp[..3] != [0x4b, 0x80, 3] || (!q.bare_preamp && preamp[3..5] != [2, 0]) || !(-30.0..=6.).contains(&preamp_db) {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (n, r) in held.iter().enumerate() {
-        // Every band is of one bank.
-        if r[..8] != [0x4b, 0x80, 9, 0, 0, n as u8, 0, 0] || r[36] != held[0][36] || (q.bank_0 && r[36] != 0) {
-            return None;
-        }
-        // One never set.
-        if r[8..34].iter().all(|b| *b == 0) && matches!(r[34], 0 | 2) {
-            continue;
-        }
-        let kind = match r[34] {
-            1 if q.slopes => BandKind::LowShelfSlope,
-            1 => BandKind::LowShelf,
-            2 => BandKind::Peaking,
-            3 if !q.slopes => BandKind::HighShelf,
-            4 => BandKind::LowPass,
-            5 => BandKind::HighPass,
+impl Dialect {
+    const fn of(d: &Device) -> Option<Self> {
+        Some(match d.key.as_bytes() {
+            b"crinear-protocol-micro" => Self::Micro,
+            b"moondrop-echo-a" => Self::Echo,
+            b"hi-max" | b"kinera-celest-ruyi-pro" => Self::Scheme11,
+            b"letshuoer-lc01" | b"audiocular-aura-pro" | b"tanchjim-space-pro" => Self::Scheme16,
+            b"crinear-protocol-max" => Self::Max,
+            b"tanchjim-space-ii" => Self::Space,
+            b"trn-black-pearl" => Self::Trn,
+            b"aful-ember-01" => Self::Ember,
+            b"truthear-keyx" => Self::Keyx,
+            b"epz-tp65" => Self::Tp65,
+            b"nicehck-octave" => Self::Octave,
             _ => return None,
-        };
-        let mut band = Band {
-            kind,
-            freq_hz: u16::from_le_bytes([r[28], r[29]]) as f32,
-            q: u16::from_le_bytes([r[30], r[31]]) as f32 / 256.,
-            gain_db: i16::from_le_bytes([r[32], r[33]]) as f32 / 256.,
-        };
-        if shelf(kind) {
-            if q.half_shelves {
-                band.gain_db *= 2.;
-            } else {
-                band.q /= std::f32::consts::SQRT_2;
+        })
+    }
+
+    fn slopes(self) -> bool {
+        matches!(self, Self::Micro | Self::Echo | Self::Scheme11)
+    }
+
+    fn own_cut(self) -> bool {
+        matches!(self, Self::Max | Self::Space)
+    }
+}
+
+const BAND: &str = "4b 01 09 18 00 ?? 00 00";
+const PREAMP: &str = "4b 01 03 02 00";
+const APPLY: &str = "4b 01 0a 04 00 00 ff ff";
+const FLASH: &str = "4b 01 01 01 00";
+
+pub const fn filter(d: &Device) -> UsbFilter {
+    let dialect = Dialect::of(d);
+    let reads: &[&str] = if matches!(dialect, Some(Dialect::Tp65)) {
+        &["4b 80 09 00 00", "4b 80 03 01"]
+    } else {
+        &["4b 80 09 00 00", "4b 80 03 00"]
+    };
+    let f = UsbFilter::new(d.vendor, d.product, d.interface, reads);
+    if d.read_only {
+        return f;
+    }
+    match dialect {
+        Some(Dialect::Tp65) => f.saved(&[BAND, APPLY], &[]),
+        Some(Dialect::Trn) => f.saved(&["4b 01 09 21 00 ?? 00 00", PREAMP, APPLY], &["4b 01 01 00 00", "4b 01 04 00 00"]),
+        Some(Dialect::Micro | Dialect::Echo) => f.saved(&[BAND, PREAMP], &["4b 01 05 00 00", "4b 01 17 00 00", APPLY, FLASH]),
+        Some(_) => f.saved(&[BAND, PREAMP, APPLY], &[FLASH]),
+        None => f,
+    }
+}
+
+fn report(payload: &[u8]) -> Report {
+    let mut r = [0; 64];
+    r[0] = 0x4b;
+    r[1..=payload.len()].copy_from_slice(payload);
+    r
+}
+
+fn band(link: &mut dyn Link, i: u8) -> Result<Report, String> {
+    let ask = report(&[0x80, 9, 0, 0, i]);
+    let r: Report = link.ask(&ask)?.try_into().map_err(|_| "short WalkPlay band")?;
+    if r[..8] != ask[..8] {
+        return Err(format!("invalid reply to WalkPlay band {i}"));
+    }
+    Ok(r)
+}
+
+fn preamp(dialect: Dialect, link: &mut dyn Link) -> Result<i8, String> {
+    let ask = report(&[0x80, 3, (dialect == Dialect::Tp65) as u8]);
+    let r = link.ask(&ask)?;
+    // The Black Pearl can leave stale status bytes before the signed gain.
+    if r.len() != 64 || r[..3] != ask[..3] || (dialect.slopes() && r[3..5] != [2, 0]) {
+        return Err("invalid WalkPlay preamp".into());
+    }
+    let db = r[5] as i8;
+    let muted = (dialect.own_cut() && db == -80) || (dialect == Dialect::Keyx && db == -40);
+    if !muted && !(-30..=6).contains(&db) {
+        return Err("invalid WalkPlay preamp register".into());
+    }
+    Ok(db)
+}
+
+struct Snapshot {
+    rows: Vec<Report>,
+    tag: u8,
+    preamp: i8,
+}
+
+fn snapshot(d: &Device, dialect: Dialect, link: &mut dyn Link) -> Result<Snapshot, String> {
+    let rows = (0..d.bands).map(|i| band(link, i)).collect::<Result<Vec<_>, _>>()?;
+    let tag = rows.first().ok_or("missing WalkPlay band")?[36];
+    if rows.iter().any(|r| r[36] != tag) || (dialect == Dialect::Micro && tag != 0) || link.target().is_some_and(|t| t != tag) {
+        return Err("WalkPlay bank changed".into());
+    }
+    Ok(Snapshot { rows, tag, preamp: preamp(dialect, link)? })
+}
+
+impl Snapshot {
+    fn holds(&self, plan: &curve::Plan) -> bool {
+        self.preamp == plan.preamp && self.rows.iter().zip(&plan.rows).all(|(a, b)| a[28..35] == b[28..35])
+    }
+}
+
+pub fn read(d: &Device, link: &mut dyn Link) -> Result<Active, String> {
+    let dialect = Dialect::of(d).ok_or("unknown WalkPlay device")?;
+    let now = snapshot(d, dialect, link)?;
+    let curve = dialect.decode(&now.rows, now.preamp).ok_or("invalid WalkPlay registers")?;
+    if dialect == Dialect::Tp65 && now.preamp != 0 {
+        link.read_only();
+    }
+    if let Some(expected) = link.expected() {
+        let plan = dialect.plan(d, expected.clone()).ok_or("invalid WalkPlay preview")?;
+        if !now.holds(&plan) {
+            return Err("WalkPlay registers differ from the preview".into());
+        }
+    }
+    Ok(Active { curve, slot: Some(now.tag) })
+}
+
+pub fn saving(d: &Device, _slot: Option<u8>) -> Option<Saving> {
+    let limits = Dialect::of(d)?.limits(d);
+    // For the auto-persisting TP65 the latch itself needs to settle before the first readback.
+    let settle_ms = if Dialect::of(d)? == Dialect::Tp65 { 0 } else { d.settle_ms };
+    (!d.read_only).then_some(Saving { limits, settle_ms, restarts: false })
+}
+
+fn same(a: &Curve, b: &Curve) -> bool {
+    a.preamp_db == b.preamp_db && a.bands.len() == b.bands.len() && a.bands.iter().zip(&b.bands)
+        .all(|(a, b)| (a.kind, a.freq_hz, a.q, a.gain_db) == (b.kind, b.freq_hz, b.q, b.gain_db))
+}
+
+pub fn rounded(d: &Device, curve: Curve) -> Option<Curve> {
+    let dialect = Dialect::of(d)?;
+    let played = dialect.plan(d, curve)?.played;
+    let checked = dialect.plan(d, played.clone())?;
+    same(&played, &checked.played).then_some(played)
+}
+
+fn checked(d: &Device, curve: &Curve) -> Result<(Dialect, curve::Plan), String> {
+    let dialect = Dialect::of(d).ok_or("unknown WalkPlay device")?;
+    let plan = dialect.plan(d, curve.clone()).filter(|p| !d.read_only && same(&p.played, curve)).ok_or("the WalkPlay curve was not previewed")?;
+    Ok((dialect, plan))
+}
+
+fn send(link: &mut dyn Link, r: &Report, ms: u32) -> Result<(), String> {
+    link.send(r)?;
+    link.wait(ms)
+}
+
+/// Mutes and KEYX writes have to take effect before the next report. Retry a
+/// measured mismatch only, never silence, a changed bank or a malformed reply.
+fn verified(link: &mut dyn Link, dialect: Dialect, r: &Report) -> Result<(), String> {
+    for _ in 0..4 {
+        if r[2] == 3 {
+            send(link, r, 50)?;
+            if preamp(dialect, link)? == r[5] as i8 {
+                return Ok(());
+            }
+        } else {
+            send(link, r, 20)?;
+            let held = band(link, r[5])?;
+            if held[36] != r[36] {
+                return Err("WalkPlay bank changed".into());
+            }
+            if held[28..35] == r[28..35] {
+                return Ok(());
             }
         }
-        out.push(band);
     }
-    Some(Active { curve: curve(out, preamp_db)?, slot: None })
+    Err("WalkPlay write did not take effect".into())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::captured::hex;
+fn gain(db: i8) -> Report {
+    report(&[1, 3, 2, 0, db as u8])
+}
 
-    /// Contour's read of a Protocol Micro: each report, then its reply.
-    fn micro() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let all: Vec<_> = include_str!("../captures/protocol-micro.txt").lines().map(hex).collect();
-        (all.iter().step_by(2).cloned().collect(), all.iter().skip(1).step_by(2).cloned().collect())
+fn latch() -> Report {
+    report(&[1, 10, 4, 0, 0, 255, 255])
+}
+
+pub fn write(d: &Device, link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
+    let (dialect, mut plan) = checked(d, curve)?;
+    let before = snapshot(d, dialect, link)?;
+    dialect.decode(&before.rows, before.preamp).ok_or("invalid WalkPlay registers")?;
+    for r in &mut plan.rows {
+        r[36] = before.tag;
     }
-
-    fn read(replies: &[Vec<u8>]) -> Option<Active> {
-        active(Quirks::MICRO, 8, replies)
-    }
-
-    #[test]
-    fn a_micro_is_asked_as_contour_does_and_reads_flat() {
-        let (asked, replies) = micro();
-        assert_eq!(reads(8), asked);
-        let flat = read(&replies).unwrap().curve;
-        assert_eq!((flat.bands.len(), flat.preamp_db), (8, 0.));
-        assert_eq!((flat.bands[0].freq_hz, flat.bands[7].freq_hz, flat.bands[0].q), (31., 4000., 0.75));
-        assert!(flat.bands.iter().all(|b| b.gain_db == 0.));
-    }
-
-    #[test]
-    fn values_are_signed_and_filters_keep_their_kind() {
-        let (_, mut replies) = micro();
-        replies[2][32..34].copy_from_slice(&(-384i16).to_le_bytes());
-        replies[0][34] = 4;
-        replies[8][5] = (-25i8) as u8;
-        let c = read(&replies).unwrap().curve;
-        assert_eq!((c.bands[2].gain_db, c.preamp_db, c.bands[0].kind), (-1.5, -25., BandKind::LowPass));
-    }
-
-    #[test]
-    fn a_reply_that_is_partly_anothers_is_no_curve() {
-        let (_, replies) = micro();
-        for (reply, byte) in [(0, 0), (1, 1), (2, 5), (3, 34), (4, 36), (8, 2)] {
-            let mut bad = replies.clone();
-            bad[reply][byte] = 255;
-            assert!(read(&bad).is_none(), "{reply} {byte}");
+    let rows = &plan.rows;
+    let stand_in = |i: usize| {
+        let freq = |r: &Report| u16::from_le_bytes([r[28], r[29]]);
+        let hz = [1000, 2000, 3000].into_iter().find(|&hz| hz != freq(&rows[i]) && (dialect != Dialect::Keyx || hz != freq(&before.rows[i]))).ok_or("no stand-in frequency")?;
+        let b = Band { kind: BandKind::Peaking, freq_hz: hz as f32, gain_db: 0., q: 1. };
+        dialect.report(&b, i as u8, before.tag).ok_or("bad WalkPlay stand-in")
+    };
+    if dialect == Dialect::Keyx {
+        // Band zero takes in the preamp register. Keep the mute there until all
+        // other filters and the final preamp have read back.
+        let first = stand_in(0)?;
+        verified(link, dialect, &gain(-40))?;
+        verified(link, dialect, &first)?;
+        for r in &rows[1..] {
+            verified(link, dialect, r)?;
         }
-        assert!(read(&replies[..8]).is_none() && read(&[]).is_none());
-        let mut short = replies;
-        short[0].pop();
-        assert!(read(&short).is_none());
+        verified(link, dialect, &gain(plan.preamp))?;
+        verified(link, dialect, &rows[0])?;
+        return send(link, &latch(), 50);
     }
+    if dialect.own_cut() {
+        // These DACs recompute their own attenuation only on the first and last
+        // band. A temporary frequency makes a dropped write observable.
+        let ends = [stand_in(0)?, stand_in(rows.len() - 1)?];
+        verified(link, dialect, &gain(-80))?;
+        for r in &ends {
+            send(link, r, d.gap_ms)?;
+        }
+    }
+    if dialect == Dialect::Tp65 && before.preamp != plan.preamp {
+        return Err("EPZ TP65 preamp is read-only".into());
+    }
+    let mut changed = rows.iter().zip(&before.rows).filter(|(r, was)| dialect != Dialect::Tp65 || r[28..35] != was[28..35]).peekable();
+    while let Some((r, _)) = changed.next() {
+        let last = changed.peek().is_none();
+        send(link, r, if last && dialect != Dialect::Trn { 120 } else { d.gap_ms })?;
+    }
+    match dialect {
+        Dialect::Tp65 => send(link, &latch(), d.settle_ms),
+        Dialect::Trn => {
+            send(link, &latch(), 50)?;
+            send(link, &gain(plan.preamp), 50)
+        }
+        Dialect::Micro | Dialect::Echo => send(link, &gain(plan.preamp), 50),
+        _ => {
+            send(link, &gain(plan.preamp), 50)?;
+            send(link, &latch(), 50)
+        }
+    }
+}
+
+pub fn store(d: &Device, link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
+    let (dialect, plan) = checked(d, curve)?;
+    if !snapshot(d, dialect, link)?.holds(&plan) {
+        return Err("WalkPlay changed before storing".into());
+    }
+    match dialect {
+        Dialect::Tp65 => return Ok(()), // Auto-persisting. No flash command is proven.
+        Dialect::Trn => {
+            send(link, &report(&[1, 1, 0]), 200)?;
+            return link.send(&report(&[1, 4, 0]));
+        }
+        Dialect::Micro | Dialect::Echo => {
+            // These two legacy commands can reset other models. Only the two
+            // devices with captures of this sequence may receive them.
+            send(link, &report(&[1, 5, 0]), 20)?;
+            send(link, &report(&[1, 0x17, 0]), 20)?;
+            send(link, &latch(), 50)?;
+        }
+        _ => {}
+    }
+    link.send(&report(&[1, 1, 1]))
 }
