@@ -1,147 +1,28 @@
-//! Saving to the FiiO KA15's USER1. The DAC stores whichever slot is active and ignores the one it is told,
-//! so nori reads the slot back before the store. Every report equals the one in Contour's captures of saves
-//! that worked, the sequence bytes too. Ported from Contour's FiioCodec.kt; see NOTICE.
+//! Regression checks against the original KA15 captures, including the exact sequence bytes.
+//! Exercise the write and store reports separately from the slot checks in fiio::write and fiio::store.
 
-use nori_plugin_sdk::onboard_eq::{Band, BandKind, Curve, Limits, Saving, Span};
+use nori_plugin_sdk::onboard_eq::{Band, BandKind, Curve, Saving};
 
-use crate::fiio::{crc8, BAND, COUNT, PREAMP};
-use crate::{shelf, Link};
+use crate::{devices::device, fiio, Link};
 
-/// The slot saves go to.
-pub const USER1: u8 = 7;
-/// How the reports that change what it plays start, and the one that has it store USER1.
-pub const WRITES: &[&str] = &["07 aa 0a 00 ?? 15", "07 aa 0a 00 ?? 17", "07 aa 0a 00 ?? 18"];
-pub const STORES: &[&str] = &["07 aa 0a 00 ?? 19 01 07"];
+const USER1: u8 = 7;
 
-const BANDS: usize = 10;
-const STORE: u8 = 0x19;
-/// Contour's pause after a store: the DAC answers again then.
-const SETTLE_MS: u32 = 2000;
-const FREQ_HZ: Span = Span { min: 20., max: 20000. };
-const GAIN_DB: Span = Span { min: -12., max: 12. };
-const Q: Span = Span { min: 0.1, max: 10. };
-/// Whole decibels: a fraction resets the DAC while it is sent (Contour's device record).
-const PREAMP_DB: Span = Span { min: -24., max: 0. };
-/// The width's register, in hundredths.
-const REGISTER: (i16, i16) = (10, 1000);
-
-/// Shelves are stored times the square root of 2, in the same register.
-fn scale(kind: BandKind) -> f32 {
-    if shelf(kind) { std::f32::consts::SQRT_2 } else { 1. }
+fn saving() -> Saving {
+    fiio::saving(device("ka15").unwrap(), Some(USER1)).unwrap()
 }
 
-/// The widths `kind` keeps once rounded to its register.
-fn widths(kind: BandKind) -> Span {
-    let least = REGISTER.0.max((Q.min * scale(kind) * 100.).ceil() as i16);
-    Span { min: least as f32 / 100. / scale(kind), max: Q.max.min(REGISTER.1 as f32 / 100. / scale(kind)) }
+fn rounded(curve: Curve) -> Option<Curve> {
+    fiio::rounded(device("ka15").unwrap(), curve)
 }
 
-pub fn saving() -> Saving {
-    let limits = Limits {
-        bands: BANDS as u8,
-        kinds: vec![BandKind::Peaking, BandKind::LowShelf, BandKind::HighShelf],
-        freq_hz: FREQ_HZ,
-        gain_db: GAIN_DB,
-        q: widths(BandKind::Peaking),
-        shelf_q: widths(BandKind::LowShelf),
-        preamp_db: PREAMP_DB,
-    };
-    Saving { limits, settle_ms: SETTLE_MS, restarts: false }
+fn write(link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
+    let d = device("ka15").unwrap();
+    let m = fiio::model(d);
+    m.apply(d, link, &m.plan(d, curve).ok_or("invalid KA15 curve")?)
 }
 
-/// `x` in steps of 1/`scale`, when it is one exactly.
-fn register(x: f32, scale: f32) -> Option<i16> {
-    let value = (x * scale).round();
-    (x.is_finite() && (x - value / scale).abs() < 0.00001).then_some(value as i16)
-}
-
-/// The band's report data after its number: exact registers, or none. A save never rounds.
-fn registers(b: &Band) -> Option<[u8; 7]> {
-    let within = |s: Span, v: f32| (s.min..=s.max).contains(&v);
-    let kind = match b.kind {
-        BandKind::Peaking => 0,
-        BandKind::LowShelf => 1,
-        BandKind::HighShelf => 2,
-        _ => return None,
-    };
-    if !within(FREQ_HZ, b.freq_hz) || !within(GAIN_DB, b.gain_db) || !within(widths(b.kind), b.q) || b.freq_hz.fract() != 0. {
-        return None;
-    }
-    let q = register(b.q * scale(b.kind), 100.).filter(|q| (REGISTER.0..=REGISTER.1).contains(q))?;
-    let ([g1, g2], [f1, f2], [q1, q2]) = (register(b.gain_db, 10.)?.to_be_bytes(), (b.freq_hz as u16).to_be_bytes(), q.to_be_bytes());
-    Some([g1, g2, f1, f2, q1, q2, kind])
-}
-
-/// `curve` as the DAC reads back once it holds it: ten bands, the unused ones flat. The pre-amp goes down to a
-/// whole decibel, so nothing gets louder.
-pub fn rounded(mut curve: Curve) -> Option<Curve> {
-    if curve.bands.len() > BANDS {
-        return None;
-    }
-    for b in &mut curve.bands {
-        b.freq_hz = b.freq_hz.round();
-        // Adding zero makes a rounded -0 the 0 it reads back as.
-        b.gain_db = (b.gain_db * 10.).round() / 10. + 0.;
-        b.q = (b.q * scale(b.kind) * 100.).round() / 100. / scale(b.kind);
-    }
-    curve.bands.resize(BANDS, Band { kind: BandKind::Peaking, freq_hz: 100., gain_db: 0., q: 1. });
-    curve.preamp_db = curve.preamp_db.floor() + 0.;
-    writes(&curve).map(|_| curve)
-}
-
-fn report(seq: u8, command: u8, data: &[u8]) -> Vec<u8> {
-    let mut r = vec![7, 0xaa, 0x0a, 0, seq, command, data.len() as u8];
-    r.extend(data);
-    r.extend([crc8(&r[1..]), 0xee]);
-    r.resize(64, 0);
-    r
-}
-
-/// The reports that have the DAC play `curve`: the pre-amp, the number of bands, then each band. None for a
-/// curve it can't hold exactly.
-fn writes(curve: &Curve) -> Option<Vec<Vec<u8>>> {
-    let whole = curve.preamp_db.fract() == 0. && (PREAMP_DB.min..=PREAMP_DB.max).contains(&curve.preamp_db);
-    if !whole || curve.bands.len() != BANDS {
-        return None;
-    }
-    let preamp = ((curve.preamp_db as i16 + 12) * 10).to_be_bytes();
-    let mut out = vec![report(0x11, PREAMP, &preamp), report(0x12, COUNT, &[BANDS as u8])];
-    for (n, b) in curve.bands.iter().enumerate() {
-        out.push(report(0x13 + n as u8, BAND, &[&[n as u8][..], &registers(b)?].concat()));
-    }
-    Some(out)
-}
-
-fn store_report() -> Vec<u8> {
-    report(0x22, STORE, &[USER1])
-}
-
-/// Whether `reply` repeats write `sent`, with the DAC's own counter and checksum.
-fn repeats(sent: &[u8], reply: &[u8]) -> bool {
-    let end = 7 + sent[6] as usize;
-    reply.len() == 64 && reply[..3] == sent[..3] && reply[5..end] == sent[5..end] && reply[end] == crc8(&reply[1..end]) && reply[end + 1] == 0xee
-}
-
-/// Whether `reply` is the short one every captured store got.
-fn stored(reply: &[u8]) -> bool {
-    reply.len() == 64 && reply[..3] == [7, 0, 0xee]
-}
-
-/// Has the DAC play `curve`, stopping at the first report it doesn't repeat.
-pub fn write(link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
-    for r in writes(curve).ok_or("the KA15 can't hold this curve")? {
-        let reply = link.ask(&r)?;
-        if !repeats(&r, &reply) {
-            return Err(format!("report {:#04x} was not repeated", r[4]));
-        }
-    }
-    Ok(())
-}
-
-/// Has the DAC store what it plays.
-pub fn store(link: &mut dyn Link) -> Result<(), String> {
-    let reply = link.ask(&store_report())?;
-    stored(&reply).then_some(()).ok_or_else(|| "the store was not acknowledged".into())
+fn store(link: &mut dyn Link) -> Result<(), String> {
+    fiio::Model::Ka15.commit(link, USER1)
 }
 
 #[cfg(test)]
@@ -153,7 +34,6 @@ mod tests {
     use super::dac::Ka15;
     use super::*;
     use crate::captured::{hex, Replies};
-    use crate::devices::device;
 
     /// Contour's four saves to USER1: the curve it was given, then its reports, each with the DAC's reply.
     fn saves() -> Vec<(Curve, Vec<Vec<u8>>)> {
@@ -219,6 +99,32 @@ mod tests {
     }
 
     #[test]
+    fn pressing_the_button_cancels_the_pending_write_or_store() {
+        struct Session(Ka15);
+
+        impl Link for Session {
+            fn target(&self) -> Option<u8> { Some(USER1) }
+
+            fn ask(&mut self, report: &[u8]) -> Result<Vec<u8>, String> {
+                self.0.ask(report)
+            }
+        }
+
+        let d = device("ka15").unwrap();
+        let curve = rounded(saves().remove(0).0).unwrap();
+        let mut session = Session(Ka15::captured());
+        session.0.press(8);
+        let before = session.0.plays();
+        assert!(fiio::write(d, &mut session, &curve).is_err());
+        assert_eq!(session.0.plays(), before);
+        session.0.press(USER1);
+        fiio::write(d, &mut session, &curve).unwrap();
+        session.0.press(8);
+        assert!(fiio::store(d, &mut session, &curve).is_err());
+        assert_eq!(session.0.stored(8), None);
+    }
+
+    #[test]
     fn every_corner_of_the_limits_can_be_held() {
         let l = saving().limits;
         let corners = [
@@ -251,7 +157,7 @@ mod tests {
         // A fraction of a decibel of pre-amp resets the DAC.
         bad(&|c| c.preamp_db = -3.5);
         bad(&|c| c.preamp_db = 1.);
-        bad(&|c| c.bands[0].kind = BandKind::LowPass);
+        bad(&|c| c.bands[0].kind = BandKind::Notch);
         bad(&|c| c.bands[0].q = 11.);
         bad(&|c| c.bands[0].freq_hz = 100.5);
         bad(&|c| c.bands.truncate(9));

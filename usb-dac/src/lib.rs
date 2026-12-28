@@ -1,13 +1,15 @@
-//! The equalizers some USB DACs store themselves, in nori. Each family has its protocol (walkplay.rs,
-//! fiio.rs); only the FiiO KA15's USER1 is saved to (ka15.rs), whose reports match a capture of a save
-//! that worked. The protocols and captures come from Contour; see NOTICE.
+//! Hardware equalizers for USB audio outputs. Each protocol owns its reports and rounding.
+//! See NOTICE for the upstream drivers, device records and captures.
 
+pub mod controls;
 pub mod devices;
 pub mod fiio;
-pub mod ka15;
+pub mod fosi;
+pub mod ktmicro;
+pub mod moondrop;
 pub mod walkplay;
 
-use nori_plugin_sdk::onboard_eq::{Band, BandKind, Curve};
+use nori_plugin_sdk::onboard_eq::{BandKind, Curve};
 
 #[cfg(target_arch = "wasm32")]
 mod plugin;
@@ -18,7 +20,43 @@ extern crate self as usb_dac;
 
 /// A DAC's HID interface: a report and the one it answers with.
 pub trait Link {
-    fn ask(&mut self, report: &[u8]) -> Result<Vec<u8>, String>;
+    fn ask(&mut self, report: &[u8]) -> Result<Vec<u8>, String> {
+        self.send(report)?;
+        self.receive(1_000)
+    }
+
+    fn send(&mut self, _report: &[u8]) -> Result<(), String> {
+        Err("output reports unavailable".into())
+    }
+
+    fn receive(&mut self, _timeout_ms: u32) -> Result<Vec<u8>, String> {
+        Err("input reports unavailable".into())
+    }
+
+    fn get_report(&mut self, _feature: bool, _id: u8, _size: u16) -> Result<Vec<u8>, String> {
+        Err("control reports unavailable".into())
+    }
+
+    fn wait(&mut self, _ms: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The listener's chosen user bank, or the bank verified at the start of this save.
+    fn target(&self) -> Option<u8> {
+        None
+    }
+    fn explicit(&self) -> bool {
+        false
+    }
+
+    /// The curve to compare against while checking a write.
+    fn expected(&self) -> Option<&Curve> {
+        None
+    }
+
+    /// This read found a firmware, mode or setting that blocks a save.
+    fn read_only(&mut self) {}
+    fn restarting(&mut self) {}
 }
 
 /// The curve a DAC plays, and the preset or bank it is in.
@@ -26,12 +64,6 @@ pub trait Link {
 pub struct Active {
     pub curve: Curve,
     pub slot: Option<u8>,
-}
-
-/// `bands` as a curve, when every value is one a DAC could play: anything else is a misread.
-fn curve(bands: Vec<Band>, preamp_db: f32) -> Option<Curve> {
-    let plays = |b: &Band| (20.0..=20000.).contains(&b.freq_hz) && (0.09..=10.05).contains(&b.q) && b.gain_db.abs() <= 12.;
-    bands.iter().all(plays).then_some(Curve { bands, preamp_db })
 }
 
 fn shelf(kind: BandKind) -> bool {

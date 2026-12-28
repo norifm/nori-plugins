@@ -1,77 +1,133 @@
-//! The DACs the plugin knows: how each is found, and what its reports look like. From Contour's device
-//! records (devices/*.json).
+//! Model information shared by the USB filters, output matching and EQ protocols.
 
-use crate::{fiio, walkplay, Active, Link};
+use crate::{fiio, fosi, ktmicro, moondrop, walkplay, Active, Link};
+use nori_plugin_sdk::onboard_eq::{BandKind, Curve, Limits, Saving, Span};
+use nori_plugin_sdk::UsbFilter;
 
-/// A DAC's protocol, and what differs between its models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    WalkPlay(walkplay::Quirks),
-    Fiio(fiio::Quirks),
+pub enum Family {
+    WalkPlay,
+    Fiio,
+    KtMicro,
+    Moondrop,
+    MoondropGen1,
+    Fosi,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct Device {
-    /// The plugin's key for it.
     pub id: &'static str,
+    pub key: &'static str,
     pub name: &'static str,
-    /// Its audio output's name in the system.
-    pub output: &'static str,
+    pub family: Family,
+    pub outputs: &'static [&'static str],
+    pub usb_names: &'static [&'static str],
+    pub read_only: bool,
     pub vendor: u16,
     pub product: u16,
-    /// The HID interface its reports go to.
     pub interface: u8,
     pub bands: u8,
-    pub protocol: Protocol,
+    pub gap_ms: u32,
+    pub settle_ms: u32,
+    pub restarts: bool,
+    pub auto_commit: bool,
+    freq: (f32, f32),
+    gain: (f32, f32),
+    q: (f32, f32),
+    shelf_q: (f32, f32),
+    kinds: &'static [BandKind],
 }
 
-const fn walkplay(id: &'static str, name: &'static str, output: &'static str, product: u16, interface: u8, bands: u8, quirks: walkplay::Quirks) -> Device {
-    Device { id, name, output, vendor: 0x3302, product, interface, bands, protocol: Protocol::WalkPlay(quirks) }
-}
-
-const fn fiio(id: &'static str, name: &'static str, output: &'static str, product: u16, interface: u8, bands: u8, quirks: fiio::Quirks) -> Device {
-    Device { id, name, output, vendor: 0x2972, product, interface, bands, protocol: Protocol::Fiio(quirks) }
-}
-
-pub const DEVICES: [Device; 9] = [
-    walkplay("protocol-micro", "CrinEar Protocol Micro", "Protocol Micro", 0xc20f, 3, 8, walkplay::Quirks::MICRO),
-    walkplay("protocol-max", "CrinEar Protocol Max", "Protocol Max", 0x43cc, 0, 10, walkplay::Quirks::MAX),
-    walkplay("black-pearl", "TRN Black Pearl", "TE-C", 0x43e8, 0, 10, walkplay::Quirks::BLACK_PEARL),
-    walkplay("space-2", "TANCHJIM SPACE II", "TANCHJIM-SPACE II", 0x4381, 0, 10, walkplay::Quirks::BLACK_PEARL),
-    walkplay("echo-a", "Moondrop Echo-A", "ECHO-A", 0x12c5, 3, 8, walkplay::Quirks::ECHO_A),
-    walkplay("ember-01", "AFUL EMBER-01", "AFUL EMBER-01", 0x44d9, 0, 10, walkplay::Quirks::EMBER_01),
-    fiio("ka15", "FiiO KA15", "FIIO KA15", 0x0104, 0, 10, fiio::Quirks::KA15),
-    fiio("ja11", "FiiO JadeAudio JA11", "JadeAudio JA11", 0x0102, 2, 5, fiio::Quirks::JA11),
-    fiio("k13-r2r", "FiiO K13 R2R", "FIIO K13 R2R", 0x0120, 3, 10, fiio::Quirks::K13),
-];
+include!("catalog.rs");
 
 pub fn device(id: &str) -> Option<&'static Device> {
-    DEVICES.iter().find(|d| d.id == id)
+    DEVICES.iter().find(|d| d.id == id || d.key == id)
+}
+
+// Keep the choice of protocol in one place. A USB ID alone is not enough to pick one.
+macro_rules! dispatch {
+    ($d:expr, $($method:ident)::+ $(, $arg:expr)*) => {
+        match $d.family {
+            Family::WalkPlay => walkplay::$($method)::+($d $(, $arg)*),
+            Family::Fiio => fiio::$($method)::+($d $(, $arg)*),
+            Family::KtMicro => ktmicro::$($method)::+($d $(, $arg)*),
+            Family::Moondrop | Family::MoondropGen1 => moondrop::$($method)::+($d $(, $arg)*),
+            Family::Fosi => fosi::$($method)::+($d $(, $arg)*),
+        }
+    };
 }
 
 impl Device {
-    /// The curve it plays now, a report per band. An error, never a guess, for anything that doesn't add up.
-    pub fn read(&self, link: &mut dyn Link) -> Result<Active, String> {
-        let asks = match self.protocol {
-            Protocol::WalkPlay(_) => walkplay::reads(self.bands),
-            Protocol::Fiio(q) => fiio::reads(q, self.bands),
-        };
-        let replies = asks.iter().map(|r| link.ask(r)).collect::<Result<Vec<_>, _>>()?;
-        let active = match self.protocol {
-            Protocol::WalkPlay(q) => walkplay::active(q, self.bands, &replies),
-            Protocol::Fiio(q) => fiio::active(q, self.bands, &replies),
-        };
-        active.ok_or_else(|| "a reply doesn't add up".into())
+    pub fn limits(&self) -> Limits {
+        let span = |(min, max)| Span { min, max };
+        Limits {
+            bands: self.bands,
+            kinds: self.kinds.to_vec(),
+            freq_hz: span(self.freq),
+            gain_db: span(self.gain),
+            q: span(self.q),
+            shelf_q: span(self.shelf_q),
+            preamp_db: span((0., 0.)),
+        }
     }
 
-    /// Slot `slot` as its maker calls it.
+    pub fn matches(&self, vendor: u16, product: u16, name: &str) -> bool {
+        (self.vendor, self.product) == (vendor, product) && (self.usb_names.is_empty() || self.usb_names.contains(&name))
+    }
+
+    pub fn read(&self, link: &mut dyn Link) -> Result<Active, String> {
+        dispatch!(self, read, link)
+    }
+
+    pub const fn filter(&self) -> UsbFilter {
+        let f = dispatch!(self, filter);
+        let (queries, controls) = dispatch!(self, settings::reports);
+        let sequence = f.stores.len() > 1 && matches!(self.family, Family::WalkPlay | Family::Moondrop);
+        UsbFilter { queries, controls, sequence, ..f }
+    }
+
+    pub fn saving(&self, slot: Option<u8>) -> Option<Saving> {
+        dispatch!(self, saving, slot)
+    }
+
+    pub fn rounded(&self, curve: Curve) -> Option<Curve> {
+        dispatch!(self, rounded, curve)
+    }
+
+    pub fn write(&self, link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
+        dispatch!(self, write, link, curve)
+    }
+
+    pub fn store(&self, link: &mut dyn Link, curve: &Curve) -> Result<(), String> {
+        dispatch!(self, store, link, curve)
+    }
+
+    pub fn settings(&self, link: &mut dyn Link) -> Result<Vec<(&'static str, i32)>, String> {
+        dispatch!(self, settings::read, link)
+    }
+
+    pub fn apply(&self, link: &mut dyn Link, id: &str, value: i32) -> Result<(), String> {
+        dispatch!(self, settings::apply, link, id, value)
+    }
+
+    pub fn destination(&self, choice: u8) -> Option<u8> {
+        match self.family {
+            Family::Fiio => fiio::destination(self, choice),
+            Family::Fosi => fosi::destination(self, choice),
+            Family::MoondropGen1 if choice == 1 => Some(0),
+            _ => None,
+        }
+    }
+
     pub fn slot(&self, slot: u8) -> String {
-        match self.protocol {
-            Protocol::Fiio(q) => fiio::slot(q, slot).map_or_else(|| slot.to_string(), Into::into),
-            Protocol::WalkPlay(_) => slot.to_string(),
+        match self.family {
+            Family::Fiio => fiio::slot(self, slot),
+            Family::Moondrop | Family::MoondropGen1 => crate::moondrop::slot(self, slot),
+            Family::Fosi => crate::fosi::slot(self, slot),
+            _ => slot.to_string(),
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,7 +187,56 @@ mod tests {
     #[test]
     fn slots_go_by_their_makers_names() {
         let named = |id: &str, slot| device(id).unwrap().slot(slot);
-        assert_eq!((named("ka15", 7), named("ka15", 4), named("k13-r2r", 161), named("ja11", 3)), ("USER1".into(), "R&B".into(), "USER2".into(), "USER1".into()));
+        assert_eq!(
+            (named("ka15", 7), named("ka15", 4), named("k13-r2r", 161), named("ja11", 3)),
+            ("USER1".into(), "R&B".into(), "USER2".into(), "USER1".into())
+        );
         assert_eq!(named("ka15", 77), "77");
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use nori_plugin_sdk::onboard_eq::Band;
+
+    #[test]
+    fn every_primary_model_can_preview_a_writable_peak() {
+        assert_eq!((MODELS, FILTER_INDEX.len()), (33, 37));
+        let peak = Band { kind: BandKind::Peaking, freq_hz: 1000., q: 1., gain_db: -3. };
+        for d in &DEVICES[..MODELS] {
+            let slot = match d.family {
+                Family::Fiio | Family::Fosi | Family::MoondropGen1 => d.destination(1),
+                Family::Moondrop => Some(7),
+                _ => None,
+            };
+            assert!(d.saving(slot).is_some() && !d.filter().writes.is_empty(), "{}", d.key);
+            let draft = Curve { preamp_db: 0., bands: vec![peak.clone()] };
+            assert!(d.rounded(draft).is_some(), "{}", d.key);
+        }
+    }
+
+    #[test]
+    fn each_usb_identity_matches_one_driver_and_one_equivalent_filter() {
+        for d in &DEVICES {
+            let matching = DEVICES.iter().filter(|v| v.matches(d.vendor, d.product, d.outputs[0]));
+            assert_eq!(matching.map(|v| v.key).collect::<Vec<_>>(), [d.key]);
+            if !d.usb_names.is_empty() {
+                assert!(!d.matches(d.vendor, d.product, "unknown"));
+            }
+            let mut filters = FILTER_INDEX.iter().map(|&i| &DEVICES[i]).filter(|v| (v.vendor, v.product) == (d.vendor, d.product));
+            let registered = filters.next().unwrap();
+            assert!(filters.next().is_none());
+            let (a, b) = (d.filter(), registered.filter());
+            assert_eq!(
+                (d.interface, a.reads, a.writes, a.stores, a.queries, a.controls),
+                (registered.interface, b.reads, b.writes, b.stores, b.queries, b.controls)
+            );
+            if d.read_only {
+                assert!(a.writes.is_empty() && a.controls.is_empty());
+            }
+        }
+        let allegro = device("kiwi-ears-allegro-mini").unwrap();
+        assert!(allegro.matches(allegro.vendor, allegro.product, "Kiwi Ears Allegro Mini"));
     }
 }
