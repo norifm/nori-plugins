@@ -43,6 +43,10 @@ impl Host for Fake {
     }
 
     fn fetch(&self, request: yt::Request) -> Result<yt::Response, Error> {
+        // The visitor's session a client opens before its first search, given apart from what a test counts.
+        if request.url.ends_with("/sw.js_data") {
+            return Ok(yt::Response { status: 200, ..Default::default() });
+        }
         self.asked.lock().unwrap().push(request);
         self.answers.lock().unwrap().pop().ok_or_else(|| Error { kind: ErrorKind::Network, detail: "down".into() })
     }

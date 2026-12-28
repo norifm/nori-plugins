@@ -57,6 +57,7 @@ go into your YouTube history and influence your recommendations.
 ## Good to know
 
 - This is best effort: YouTube can stop it working at any time.
+- An artist's page lists up to about 150 songs. More are on the artist's albums.
 - nori fetches the next song ahead, in full.
 - Live videos are left out.
 - Albums, Artists and Songs show the first page of each.
