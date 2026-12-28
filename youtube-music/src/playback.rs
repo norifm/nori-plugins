@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use innertube_music as yt;
 use nori_plugin_sdk::provider::{StreamSource, StreamUse};
-use nori_plugin_sdk::types::Error;
+use nori_plugin_sdk::types::{Error, ErrorKind};
 
 use crate::host::{block, Host, Wire};
 use crate::YouTube;
@@ -120,12 +120,22 @@ fn capped(url: &str) -> bool {
 impl<H: Host + Sync> YouTube<H> {
     /// Video `video`'s stream as YouTube gives it now: through the account's players while signed in.
     fn resolve(&mut self, video: &str, now: Instant) -> Result<yt::Stream, Error> {
-        let result = if self.signed_in() {
+        let signed_in = self.signed_in();
+        let result = if signed_in {
             self.open.streams.resolve(&self.host, &self.open.api, video, now)
         } else {
             block(self.open.api.player(&Wire(&self.host), video))
         };
-        self.after(result)
+        // An account would play it: nori offers to sign in. YouTube's other refusals are the song's alone.
+        let wanted = result.as_ref().is_err_and(|e| matches!(e, yt::Error::SignedOut) || !signed_in && e.bot_check());
+        self.after(result).map_err(|e| {
+            let kind = match e.kind {
+                _ if wanted => ErrorKind::Unauthorized,
+                ErrorKind::Unauthorized => ErrorKind::Refused,
+                kind => kind,
+            };
+            Error { kind, ..e }
+        })
     }
 
     pub(crate) fn stream(&mut self, video: &str, use_: StreamUse) -> Result<StreamSource, Error> {
