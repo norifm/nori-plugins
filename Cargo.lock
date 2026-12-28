@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "moving-covers"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "nori-plugin-sdk",
  "serde_json",

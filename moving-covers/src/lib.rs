@@ -15,12 +15,11 @@ use nori_plugin_sdk::{http, log, store, Manifest, Place, Row, RowKind, Slots};
 const STORE: &str = "us";
 /// Store key of the web player's token.
 const TOKEN_KEY: &str = "token";
-/// Store key of when finding the token last failed, Unix seconds.
+/// Store key of the last failed token lookup or rejected refresh, Unix seconds.
 const TOKEN_FAILED_KEY: &str = "token-failed";
 /// How long "no motion video" is kept, seconds.
 const NONE_KEPT_S: i64 = 7 * 24 * 3600;
-/// How long after failing to find the token it isn't looked for again (it means reading megabytes of
-/// script), seconds.
+/// How long to pause uncached album lookups after a token failure, seconds.
 const TOKEN_RETRY_S: i64 = 30 * 60;
 /// Per-request timeout.
 const REQUEST_MS: u32 = 10_000;
@@ -155,6 +154,11 @@ impl<H: Host> MovingCovers<H> {
     }
 
     fn find(&self, artist: &str, album: &str, year: u32) -> Found {
+        // Until the catalogue can be asked again, even a successful album search is wasted.
+        let failed = self.host.get(TOKEN_FAILED_KEY).and_then(|b| String::from_utf8(b).ok()?.parse::<i64>().ok());
+        if failed.is_some_and(|at| (0..TOKEN_RETRY_S).contains(&self.host.now().saturating_sub(at))) {
+            return Found::Failed;
+        }
         let term = parse::form_encode(&format!("{artist} {album}"));
         let url = format!("https://itunes.apple.com/search?term={term}&media=music&entity=album&limit=10&country={STORE}");
         let Some((200, search)) = self.host.fetch(&url, &[], REQUEST_MS) else { return Found::Failed };
@@ -169,7 +173,8 @@ impl<H: Host> MovingCovers<H> {
         if ids.is_empty() {
             return Found::None;
         }
-        let Some(mut token) = self.web_token(false) else { return Found::Failed };
+        // Older versions kept the rejected token alongside the failure time.
+        let Some(mut token) = self.web_token(failed.is_some()) else { return Found::Failed };
         // At most two catalogue lookups.
         for id in ids.iter().take(2) {
             let Some(mut answer) = self.catalogue(id, &token) else { return Found::Failed };
@@ -180,6 +185,7 @@ impl<H: Host> MovingCovers<H> {
                 token = fresh;
                 let Some(again) = self.catalogue(id, &token) else { return Found::Failed };
                 if matches!(again.0, 401 | 403) {
+                    self.host.remove(TOKEN_KEY);
                     self.host.set(TOKEN_FAILED_KEY, self.host.now().to_string().as_bytes());
                     return Found::Failed;
                 }
@@ -209,17 +215,12 @@ impl<H: Host> MovingCovers<H> {
         self.host.fetch(&url, &[("Authorization", &bearer), ("Origin", "https://music.apple.com")], REQUEST_MS)
     }
 
-    /// The developer token: kept unless `fresh`, else scraped (not again within [`TOKEN_RETRY_S`] of a
-    /// failure).
+    /// The developer token, kept unless `fresh`.
     fn web_token(&self, fresh: bool) -> Option<String> {
         if !fresh {
             if let Some(t) = self.host.get(TOKEN_KEY).filter(|t| !t.is_empty()) {
                 return Some(String::from_utf8_lossy(&t).into_owned());
             }
-        }
-        let failed = self.host.get(TOKEN_FAILED_KEY).and_then(|b| String::from_utf8(b).ok()?.parse::<i64>().ok());
-        if failed.is_some_and(|at| self.host.now() - at < TOKEN_RETRY_S) {
-            return None;
         }
         let found = self.scrape();
         match &found {
