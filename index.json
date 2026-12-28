@@ -466,6 +466,13 @@
       "id": "fm.nori.usb-dac",
       "versions": [
         {
+          "version": "0.2.0",
+          "api": 10,
+          "released": "2026-12-28",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/usb-dac-0.2.0/usb-dac-0.2.0.noriplugin",
+          "sha256": "cd5e0331fd90bb1be16baa06982e1ee0dbbb60cc5895877f1b01beb7b8d5cda4"
+        },
+        {
           "version": "0.1.0",
           "api": 10,
           "released": "2026-12-22",
@@ -474,13 +481,19 @@
         }
       ],
       "name": "USB DAC equalizer",
-      "about": "Read the equalizer stored in your USB DAC, and run nori\u2019s on it.",
-      "source": "https://github.com/norifm/nori-plugins/tree/usb-dac-0.1.0/usb-dac",
-      "points": [],
+      "about": "Read and save EQ curves on a compatible USB DAC and adjust its hardware settings.",
+      "source": "https://github.com/norifm/nori-plugins/tree/usb-dac-0.2.0/usb-dac",
+      "points": [
+        "lifecycle",
+        "onboard-eq"
+      ],
       "imports": [
+        "log",
+        "rows",
         "session",
         "types",
-        "usb-hid"
+        "usb-hid",
+        "usb-reports"
       ],
       "net": [],
       "category": "device",
