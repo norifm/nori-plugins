@@ -43,6 +43,30 @@ fn append(api: &impl Api, item: &Value, songs: Vec<String>) -> Result<(), Error>
 }
 
 impl Catalog {
+    pub(crate) fn remove(&mut self, api: &impl Api, uri: &str, order: &[String], index: u32) -> Result<(), Error> {
+        let stale = || error(ErrorKind::Refused, "Refresh the Music Assistant playlist before removing a track");
+        let shown = self.playlist.as_ref().filter(|p| p.uri == uri).ok_or_else(stale)?;
+        // A background read can replace the cached mapping while an older page stays visible.
+        if !shown.tracks.iter().map(|(_, id)| id).eq(order) {
+            return Err(stale());
+        }
+        let Some((Some(position), song)) = shown.tracks.get(index as usize) else { return Err(stale()) };
+        let item = editable(api, uri)?;
+        let current = related(api, &item, "music/playlists/playlist_tracks", 0)?;
+        let visible = rows(&current)?.iter().filter(|row| self.visible(row, "track"));
+        let actual = visible.map(|row| (row["position"].as_u64(), row["uri"].as_str()));
+        let expected = shown.tracks.iter().map(|(pos, id)| (*pos, Some(id.as_str())));
+        if *position == 0 || !actual.eq(expected) {
+            return Err(stale());
+        }
+        api.command(
+            "music/playlists/remove_playlist_tracks",
+            json!({"db_playlist_id":library_id(&item)?, "positions_to_remove":[position], "uris":[song]}),
+        )?;
+        self.playlist = None;
+        Ok(())
+    }
+
     pub(crate) fn write(&mut self, api: &impl Api, change: Change) -> Result<(), Error> {
         match change {
             Change::Star((kind, uri, on)) => {
@@ -65,24 +89,8 @@ impl Catalog {
                 append(api, &item, songs)?;
             }
             Change::AddToPlaylist((uri, songs)) => append(api, &editable(api, &uri)?, songs)?,
-            Change::RemoveFromPlaylist((uri, index)) => {
-                let stale = || error(ErrorKind::Refused, "Refresh the Music Assistant playlist before removing a track");
-                let Some((Some(position), song)) = self.playlist.as_ref().filter(|p| p.uri == uri).and_then(|p| p.tracks.get(index as usize)) else {
-                    return Err(stale());
-                };
-                let item = editable(api, &uri)?;
-                let current = related(api, &item, "music/playlists/playlist_tracks", 0)?;
-                if *position == 0 || !rows(&current)?.iter().any(|row| row["position"] == *position && row["uri"] == *song) {
-                    return Err(stale());
-                }
-                api.command(
-                    "music/playlists/remove_playlist_tracks",
-                    json!({
-                        "db_playlist_id": library_id(&item)?, "positions_to_remove": [position], "uris": [song]
-                    }),
-                )?;
-                self.playlist = None;
-            }
+            // A bare index from an older host cannot identify the row after another read.
+            Change::RemoveFromPlaylist(_) => return Err(error(ErrorKind::Refused, "Update nori to remove Music Assistant playlist tracks safely")),
             Change::RenamePlaylist((uri, name)) => {
                 let mut item = editable(api, &uri)?;
                 item["name"] = json!(name);

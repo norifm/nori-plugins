@@ -120,6 +120,15 @@ impl Provider for MusicAssistant {
     }
 }
 
+impl nori_plugin_sdk::PlaylistRows for MusicAssistant {
+    fn edit_row(&mut self, list: String, order: Vec<String>, from: u32, to: Option<u32>) -> Result<(), Error> {
+        if to.is_some() {
+            return Err(error(ErrorKind::Unsupported, "Music Assistant does not support moving playlist tracks"));
+        }
+        self.catalog.remove(connected(&self.connection)?, &list, &order, from)
+    }
+}
+
 impl Account for MusicAssistant {
     fn id(&mut self) -> Option<String> {
         self.connection.as_ref()?.account_id()
@@ -153,4 +162,4 @@ const MANIFEST: Manifest = Manifest {
     ..Manifest::new("community.music-assistant")
 };
 
-nori_plugin_sdk::plugin!(MusicAssistant, MANIFEST, provider, account, lifecycle, hooks, receiver);
+nori_plugin_sdk::plugin!(MusicAssistant, MANIFEST, provider, account, lifecycle, hooks, playlist_rows, receiver);

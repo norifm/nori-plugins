@@ -50,6 +50,7 @@ enum Kind {
     Snapshot,
     Page,
     Command,
+    Jump,
 }
 
 enum Command {
@@ -159,7 +160,18 @@ impl Mirror {
     pub(super) fn command(&mut self, command: Control, out: &mut Vec<Action>) {
         use Command::Call;
         use Control::*;
-        if matches!(command, PlayAt(_) | Remove(_) | Move(_) | Clear) && (!self.ready || self.reload || self.pages.is_some()) {
+        // The engine holds audio until a stream boundary after a jump. Reject
+        // stale seeks explicitly instead of applying them to a new occurrence.
+        // PlayAt names the last displayed entry by its stable queue item ID.
+        let refreshing = !self.ready || self.reload || self.pages.is_some();
+        let jump = matches!(command, PlayAt(_) | Seek(_) | Next | Previous);
+        if matches!(command, Seek(_)) && (refreshing || self.current.is_none())
+            || matches!(command, PlayAt((at, _)) if self.entries.get(at as usize).is_none())
+        {
+            out.push(Action::Clear);
+            return;
+        }
+        if matches!(command, Remove(_) | Move(_) | Clear) && refreshing {
             return;
         }
         if let Replace((ids, _, _)) | Enqueue((ids, _)) = &command {
@@ -178,6 +190,9 @@ impl Mirror {
             if matches!(command, Pause) {
                 self.commands.clear();
             } else {
+                if jump {
+                    out.push(Action::Clear);
+                }
                 out.push(Action::Failure("Too many pending Music Assistant commands. Try again after the player catches up.".into()));
                 return;
             }
@@ -259,7 +274,8 @@ impl Mirror {
             (Kind::Command, "delete_item", json!({"item_id_or_index":entry}))
         } else if self.ready && matches!(self.commands.front(), Some(Command::Call(..))) {
             let Some(Command::Call(method, args)) = self.commands.pop_front() else { unreachable!() };
-            (Kind::Command, method, args)
+            let kind = if matches!(method, "play_index" | "seek" | "next" | "previous") { Kind::Jump } else { Kind::Command };
+            (kind, method, args)
         } else if !self.ready || std::mem::take(&mut self.refresh) {
             (Kind::Snapshot, "get", json!({}))
         } else if self.reload || self.pages.is_some() {
@@ -335,9 +351,14 @@ impl Mirror {
             }
             Kind::Page if self.reload => {}
             Kind::Page => self.page(config, decode(message.result)?, out)?,
-            Kind::Command => {
+            Kind::Command | Kind::Jump => {
                 if message.error_code.is_some() {
-                    self.commands.clear();
+                    // Drop dependent edits, but never let a failed request swallow a later stop.
+                    let jumping = request.kind == Kind::Jump || self.commands.iter().any(|op| matches!(op, Command::Call("play_index" | "seek" | "next" | "previous", _)));
+                    self.commands.retain(|op| matches!(op, Command::Call("pause" | "stop", _)));
+                    if jumping && self.commands.is_empty() {
+                        out.push(Action::Clear);
+                    }
                     out.push(Action::Failure("Music Assistant rejected the playback command.".into()));
                 }
                 self.refresh = true;
