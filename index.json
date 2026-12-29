@@ -1,6 +1,45 @@
 {
   "plugins": [
     {
+      "id": "community.music-assistant",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "api": 10,
+          "released": "2026-12-29",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/music-assistant-0.1.0/music-assistant-0.1.0.noriplugin",
+          "sha256": "dea1dabc3a75e0e5a7ec13ce7a61aecca80e58fb35c92f6f25090f70a5f05290"
+        }
+      ],
+      "name": "Music Assistant",
+      "about": "Browse Music Assistant and play on connected speakers or groups. Listen here with Sendspin on supported nori builds.",
+      "source": "https://github.com/norifm/nori-plugins/tree/music-assistant-0.1.0/music-assistant",
+      "points": [
+        "lifecycle",
+        "hooks",
+        "provider",
+        "account",
+        "receiver"
+      ],
+      "imports": [
+        "cast",
+        "http",
+        "notices",
+        "session",
+        "settings",
+        "timers",
+        "types"
+      ],
+      "net": [
+        "lan",
+        "server",
+        "*"
+      ],
+      "category": "service",
+      "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/music-assistant/README.md",
+      "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/music-assistant/icon.png"
+    },
+    {
       "id": "fm.nori.mix-tuning",
       "versions": [
         {
