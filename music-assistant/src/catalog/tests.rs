@@ -150,11 +150,11 @@ fn remove_maps_visible_duplicates_back_to_their_own_position_and_rejects_stale_r
     let Page::Playlist(page) = catalog.read(&api, Request::Playlist(uri.into())).unwrap() else { panic!() };
     assert_eq!(page.playlist.song_count, Some(2));
     assert_eq!(page.songs[0].id, page.songs[1].id);
-    let remove = || Change::RemoveFromPlaylist((uri.into(), 1));
-    assert_eq!(catalog.write(&api, remove()).unwrap_err().kind, ErrorKind::Refused);
-    catalog.write(&api, remove()).unwrap();
+    let order: Vec<_> = page.songs.into_iter().map(|s| s.id).collect();
+    assert_eq!(catalog.remove(&api, uri, &order, 1).unwrap_err().kind, ErrorKind::Refused);
+    catalog.remove(&api, uri, &order, 1).unwrap();
     assert_eq!(api.calls.borrow()[6], json!({"db_playlist_id":"15","positions_to_remove":[4],"uris":["library://track/7"]}));
-    assert_eq!(catalog.write(&api, remove()).unwrap_err().kind, ErrorKind::Refused);
+    assert_eq!(catalog.remove(&api, uri, &order, 1).unwrap_err().kind, ErrorKind::Refused);
 }
 
 #[test]
@@ -223,4 +223,34 @@ fn a_read_only_playlist_keeps_no_removal_index() {
     let Page::Playlist(page) = catalog.read(&api, Request::Playlist("library://playlist/19".into())).unwrap() else { panic!() };
     assert_eq!(page.songs.len(), 1);
     assert!(catalog.playlist.is_none());
+}
+
+#[test]
+fn a_background_read_cannot_retarget_a_visible_playlist_edit() {
+    let mut playlist = item("playlist", 15);
+    playlist["is_editable"] = json!(true);
+    let tracks = |ids: &[u32]| ids.iter().enumerate().map(|(i, &id)| {
+        let mut row = item("track", id);
+        row["position"] = json!(i + 1);
+        row
+    }).collect::<Vec<_>>();
+    let new = json!(tracks(&[9, 1, 2]));
+    let api = Server::new([
+        ("music/item_by_uri", playlist.clone()),
+        ("music/playlists/playlist_tracks", json!(tracks(&[1, 2]))),
+        ("music/item_by_uri", playlist.clone()),
+        ("music/playlists/playlist_tracks", new.clone()),
+        ("music/item_by_uri", playlist),
+        ("music/playlists/playlist_tracks", new),
+        ("music/playlists/remove_playlist_tracks", Value::Null),
+    ]);
+    let uri = "library://playlist/15";
+    let mut catalog = Catalog::default();
+    let Page::Playlist(page) = catalog.read(&api, Request::Playlist(uri.into())).unwrap() else { panic!() };
+    let order: Vec<_> = page.songs.into_iter().map(|s| s.id).collect();
+    catalog.read(&api, Request::Playlist(uri.into())).unwrap();
+    assert_eq!(order[1], "library://track/2");
+    assert_eq!(catalog.remove(&api, uri, &order, 1).unwrap_err().kind, ErrorKind::Refused);
+    assert_eq!(catalog.write(&api, Change::RemoveFromPlaylist((uri.into(), 1))).unwrap_err().kind, ErrorKind::Refused);
+    assert!(api.calls.borrow().iter().all(|args| args["positions_to_remove"].is_null()));
 }
