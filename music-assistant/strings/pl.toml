@@ -1,0 +1,5 @@
+name = "Music Assistant"
+about = "Przeglądaj bibliotekę Music Assistant i odtwarzaj muzykę na głośnikach lub grupach. W zgodnych wersjach nori możesz też słuchać na tym urządzeniu przez Sendspin."
+cast_failed = "Nie udało się sterować odtwarzaczem Music Assistant. Sprawdź odtwarzacz i swoje uprawnienia."
+cast_discovery = "Nie udało się pobrać listy odtwarzaczy Music Assistant."
+choose_player = "Aby odtworzyć ten utwór, wybierz odtwarzacz Music Assistant na liście urządzeń wyjściowych."

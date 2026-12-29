@@ -1,0 +1,5 @@
+name = "Music Assistant"
+about = "Browse Music Assistant and play on connected speakers or groups. Listen here with Sendspin on supported nori builds."
+cast_failed = "Couldn't control the Music Assistant player. Check the player and your permissions."
+cast_discovery = "Couldn't load Music Assistant players."
+choose_player = "Choose a Music Assistant player in the output picker to play this track."

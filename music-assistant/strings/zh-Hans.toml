@@ -1,0 +1,5 @@
+name = "Music Assistant"
+about = "浏览 Music Assistant 音乐库，在已连接的扬声器或扬声器组上播放。支持 Sendspin 的 nori 版本还可以在此设备上播放。"
+cast_failed = "无法控制 Music Assistant 播放器。请检查播放器和你的权限。"
+cast_discovery = "无法加载 Music Assistant 播放器列表。"
+choose_player = "请在输出设备列表中选择 Music Assistant 播放器来播放这首歌曲。"

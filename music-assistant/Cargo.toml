@@ -1,0 +1,15 @@
+[package]
+name = "music-assistant"
+version = "0.1.0"
+authors = ["AnnikenYT"]
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nori-plugin-sdk.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+url = "2"
