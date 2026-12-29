@@ -378,3 +378,47 @@ fn a_stalled_player_limits_work_and_still_accepts_stop() {
     let next = s.receive(response(&first, Value::Null), 360);
     assert_eq!(sent(&next, API)["command"], "player_queues/stop");
 }
+
+#[test]
+fn play_at_during_a_refresh_targets_the_visible_occurrence() {
+    let mut s = ready();
+    let page = s.receive(push("queue_items_updated", snapshot(3, 0)), 220);
+    s.receive(Event::Command(Control::PlayAt((1, 0))), 230);
+    let next = s.receive(response(&page, json!([item(1, 7), item(0, 7), item(2, 8)])), 240);
+    assert_eq!(sent(&next, API)["args"]["index"], "entry1");
+    let error = text(API, json!({"message_id":sent(&next, API)["message_id"],"error_code":3}));
+    // The host suspended PCM for the jump. A rejected selection cannot
+    // rely on a new stream coming from the server to unblock it.
+    assert!(s.receive(error, 250).iter().any(|a| matches!(a, Action::Clear)));
+}
+
+#[test]
+fn disconnected_seek_does_not_apply_to_a_new_queue() {
+    let mut s = ready();
+    s.receive(Event::Closed(API), 220);
+    s.receive(Event::Command(Control::Seek(30_000)), 230);
+    s.receive(Event::Wake, SECOND + 220);
+    let query = handshake(&mut s);
+    let page = s.receive(response(&query, snapshot(1, 0)), SECOND + 400);
+    assert_eq!(sent(&page, API)["command"], "player_queues/items");
+    let actions = s.receive(response(&page, json!([item(8, 1)])), SECOND + 500);
+    assert!(actions.iter().all(|a| !matches!(a, Action::Send(_))));
+}
+
+#[test]
+fn rejecting_an_earlier_command_still_delivers_stop() {
+    let mut s = ready();
+    let first = s.receive(Event::Command(Control::Seek(10_000)), 220);
+    s.receive(Event::Command(Control::Stop), 230);
+    let error = text(API, json!({"message_id":sent(&first, API)["message_id"],"error_code":3}));
+    assert_eq!(sent(&s.receive(error, 240), API)["command"], "player_queues/stop");
+}
+
+#[test]
+fn rejecting_an_edit_releases_audio_held_for_a_cancelled_seek() {
+    let mut s = ready();
+    let first = s.receive(Event::Command(Control::Repeat(1)), 220);
+    s.receive(Event::Command(Control::Seek(10_000)), 230);
+    let error = text(API, json!({"message_id":sent(&first, API)["message_id"],"error_code":3}));
+    assert!(s.receive(error, 240).iter().any(|a| matches!(a, Action::Clear)));
+}
