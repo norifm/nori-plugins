@@ -1064,7 +1064,7 @@ fn feed_shelves_keep_their_kinds() {
 }
 
 /// Signed in, Library's artists are those the account subscribes to and its songs those in its library,
-/// one page of them.
+/// including subsequent pages.
 #[test]
 fn the_library_lists_its_artists_and_songs() {
     let mut yt = signed_in(30, vec![answer(200, "library_artists", &[]), answer(200, "library_songs", &[])]);
@@ -1073,8 +1073,131 @@ fn the_library_lists_its_artists_and_songs() {
     assert_eq!(a.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect::<Vec<_>>(), [("yt-UCRr1xG_2WIDs18a6cIiCxeA", "Daft Punk"), ("yt-UClYV6hHlupm_S_ObS1W-DYw", "The Weeknd")]);
     let Page::Songs(s) = yt.read(Request::Songs((2, 0))).unwrap() else { panic!("songs") };
     assert_eq!(s.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["yt-khnokW3Mw24", "yt-Rgrt_8mXrK8"], "as many as asked");
-    assert!(matches!(yt.read(Request::Songs((2, 2))), Ok(Page::None)), "one page: none past it");
+    let Page::Songs(rest) = yt.read(Request::Songs((2, 2))).unwrap() else { panic!("missing second page") };
+    assert_eq!(rest.len(), 1);
     assert_eq!(asked(&yt), 2);
+}
+
+fn json_response(value: serde_json::Value) -> yt::Response {
+    yt::Response { status: 200, body: value.to_string().into_bytes(), set_cookies: Vec::new() }
+}
+
+fn long_library() -> Vec<yt::Response> {
+    use serde_json::json;
+    let mut first: serde_json::Value = serde_json::from_str(&fixture("library_songs")).unwrap();
+    let shelf = first.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/itemSectionRenderer/contents/0/musicShelfRenderer").unwrap();
+    let row = shelf["contents"][1].clone();
+    let entries = |start, end| (start..end).map(|i| {
+        let mut item = row.clone();
+        item["musicResponsiveListItemRenderer"]["playlistItemData"]["videoId"] = json!(format!("track{i:06}"));
+        item
+    }).collect::<Vec<_>>();
+    shelf["contents"] = json!(entries(0, 201));
+    let more = |at| json!([{"nextContinuationData":{"continuation":format!("page{at}")}}]);
+    shelf["continuations"] = more(201);
+    let mut replies = vec![json_response(first)];
+    for start in (201..5085).step_by(100) {
+        let end = (start + 100).min(5085);
+        let mut page = json!({"contents":entries(start, end)});
+        if end < 5085 {
+            page["continuations"] = more(end);
+        }
+        replies.push(json_response(json!({"continuationContents":{"musicShelfContinuation":page}})));
+    }
+    replies
+}
+
+#[test]
+fn library_downloads_and_uncached_offsets_can_pass_forty_pages() {
+    let replies = long_library();
+    let mut yt = signed_in(30, replies.clone());
+    let Page::Songs(all) = yt.read(Request::Songs((i32::MAX as u32, 0))).unwrap() else { panic!("no library") };
+    assert_eq!(all.len(), 5085);
+    yt.open.forget_pages();
+    *yt.host.answers.lock().unwrap() = replies.into_iter().rev().collect();
+    let Page::Songs(last) = yt.read(Request::Songs((200, 5000))).unwrap() else { panic!("no last page") };
+    assert_eq!(last.len(), 85);
+    assert_eq!(last[0].id, all[5000].id);
+}
+
+#[test]
+fn library_pages_span_youtube_continuations_and_retry_after_an_interruption() {
+    let mut replies = long_library();
+    replies.insert(1, answer(503, "", &[]));
+    let requests = replies.len();
+    let mut yt = signed_in(30, replies);
+    let page = |yt: &mut YouTube<Fake>, at| {
+        let Page::Songs(v) = yt.read(Request::Songs((200, at))).unwrap() else { panic!("no page") };
+        v.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+    let mut all = page(&mut yt, 0);
+    assert_eq!((all.len(), asked(&yt)), (200, 1));
+    assert!(yt.read(Request::Songs((200, 200))).is_err());
+    for offset in (200..5085).step_by(200) {
+        let batch = page(&mut yt, offset);
+        assert_eq!(batch.len(), (5085 - offset).min(200) as usize);
+        all.extend(batch);
+    }
+    assert_eq!(all, (0..5085).map(|i| format!("yt-track{i:06}")).collect::<Vec<_>>());
+    assert_eq!(asked(&yt), requests);
+}
+
+#[test]
+fn a_repeating_continuation_cannot_duplicate_a_whole_host_page() {
+    use serde_json::json;
+    let mut first: serde_json::Value = serde_json::from_str(&fixture("library_songs")).unwrap();
+    let shelf = first.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/itemSectionRenderer/contents/0/musicShelfRenderer").unwrap();
+    shelf["contents"] = json!([shelf["contents"][1]]);
+    shelf["continuations"] = json!([{"nextContinuationData":{"continuation":"again"}}]);
+    let second = json!({"continuationContents":{"musicShelfContinuation":shelf}});
+    let mut yt = signed_in(30, vec![json_response(first), json_response(second)]);
+    yt.read(Request::Songs((1, 0))).unwrap();
+    assert!(matches!(yt.read(Request::Songs((1, 1))), Err(Error { kind: ErrorKind::Parse, .. })));
+    assert_eq!(asked(&yt), 2);
+}
+
+#[test]
+fn library_album_offsets_and_a_fresh_first_page() {
+    let mut yt = signed_in(30, vec![answer(200, "library_albums", &[]), answer(200, "", &[])]);
+    let mut page = |offset| {
+        let Page::Albums(v) = yt.read(Request::Albums((AlbumSort::Newest, 1, offset))).unwrap() else { panic!("albums") };
+        v.into_iter().map(|a| a.id).collect::<Vec<_>>()
+    };
+    assert_ne!(page(0)[0], page(1)[0]);
+    assert!(page(2).is_empty());
+    assert!(page(0).is_empty());
+    assert_eq!(asked(&yt), 2);
+}
+
+#[test]
+fn edits_use_fresh_occurrences_and_refuse_changed_lists() {
+    use serde_json::json;
+    let playlist = || {
+        let mut page: serde_json::Value = serde_json::from_str(&fixture("playlist")).unwrap();
+        let rows = page.pointer_mut("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents").unwrap().as_array_mut().unwrap();
+        rows[2] = rows[0].clone();
+        for (row, key) in rows.iter_mut().zip(["one", "two", "three"]) {
+            row["musicResponsiveListItemRenderer"]["playlistItemData"]["playlistSetVideoId"] = json!(key);
+        }
+        json_response(page)
+    };
+    let list = "yt-VLPL1".to_string();
+    let order = vec!["yt-khnokW3Mw24".into(), "yt-Rgrt_8mXrK8".into(), "yt-khnokW3Mw24".into()];
+    for (from, to, place, next) in [(2, Some(0), "three", Some("one")), (0, Some(1), "one", Some("three")), (0, Some(2), "one", None), (2, None, "three", None)] {
+        let mut yt = signed_in(30, vec![playlist(), json_response(json!({"status":"STATUS_SUCCEEDED"}))]);
+        yt.edit_row(list.clone(), order.clone(), from, to).unwrap();
+        let requests = yt.host.asked.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+        let action = &body["actions"][0];
+        assert_eq!(action["setVideoId"], place);
+        assert_eq!(action["movedSetVideoIdSuccessor"].as_str(), next);
+        assert_eq!(action["action"], if to.is_some() { "ACTION_MOVE_VIDEO_BEFORE" } else { "ACTION_REMOVE_VIDEO" });
+    }
+    for to in [None, Some(0)] {
+        let mut yt = signed_in(30, vec![playlist()]);
+        assert!(yt.edit_row(list.clone(), order[..2].to_vec(), 1, to).is_err());
+        assert_eq!(asked(&yt), 1);
+    }
 }
 
 /// Signed in, playlists are the account's: made with their songs, added to, a song taken out by its
