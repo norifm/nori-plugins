@@ -19,7 +19,7 @@ use nori_plugin_sdk::provider::{
     AccountState, Change, Field, FieldSpec, Identity, IdentityKind, LibrarySection, Page, Profile, ProfileRules, ProviderInfo, Request, SignInResult, SignInWay, StarKind, StreamSource, StreamUse,
 };
 use nori_plugin_sdk::types::{Album, AlbumPage, Artist, ArtistAbout, ArtistPage, ArtistRef, Error, ErrorKind, Explicit, Found, Playlist, PlaylistPage, ReleaseKind, Shelf, Song};
-use nori_plugin_sdk::{Account, Category, GuestStreams, Listening, Manifest, Provider, Row, SignInCopy, SongLink};
+use nori_plugin_sdk::{Account, Category, GuestStreams, Listening, Manifest, PlaylistRows, Provider, Row, SignInCopy, SongLink};
 
 use account::Kept;
 use host::{block, Host, Nori, Wire};
@@ -556,6 +556,47 @@ impl<H: Host + Sync> YouTube<H> {
     }
 }
 
+impl<H: Host + Sync> PlaylistRows for YouTube<H> {
+    fn edit_row(&mut self, list: String, order: Vec<String>, from: u32, to: Option<u32>) -> Result<(), Error> {
+        self.open.forget_pages();
+        self.change_row(&list, Some(&order), from, to)
+    }
+}
+
+impl<H: Host + Sync> YouTube<H> {
+    fn change_row(&mut self, list: &str, order: Option<&[String]>, from: u32, to: Option<u32>) -> Result<(), Error> {
+        self.fresh()?;
+        if !self.signed_in() {
+            return Err(nowhere());
+        }
+        let list = raw(list)?;
+        let answer = block(self.open.api.playlist(&Wire(&self.host), list));
+        let page = self.after(answer)?;
+        // Positions count visible rows only. A changed order must never target a different occurrence.
+        let rows: Vec<_> = page.songs.iter().filter(|s| !s.live).collect();
+        if let Some(order) = order {
+            if !order.iter().map(|s| raw_id(s)).eq(rows.iter().map(|s| Some(s.video_id.as_str()))) {
+                return Err(Error { kind: ErrorKind::Refused, detail: "The playlist changed. Refresh it and try again.".into() });
+            }
+        }
+        let missing = || Error { kind: ErrorKind::NotFound, detail: "No such playlist entry".into() };
+        let row = rows.get(from as usize).ok_or_else(missing)?;
+        let api = &self.open.api;
+        let wire = Wire(&self.host);
+        let result = match to {
+            Some(to) if to as usize >= rows.len() => return Err(missing()),
+            Some(to) if from == to => return Ok(()),
+            Some(to) => {
+                // Moving down removes a row before the destination.
+                let next = rows.get(to as usize + usize::from(from < to)).copied();
+                block(api.move_in_playlist(&wire, list, row, next))
+            }
+            None => block(api.remove_from_playlist(&wire, list, row)),
+        };
+        self.after(result)
+    }
+}
+
 impl<H: Host + Sync> Listening for YouTube<H> {
     fn recent_plays(&mut self) -> Result<Vec<Song>, Error> {
         self.fresh()?;
@@ -647,9 +688,9 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 let lists = self.open.written.lists(lists, Instant::now());
                 Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(saved_playlist).collect())
             }
-            Request::Albums((_, _, 0)) if signed_in => Page::Albums(saved_albums(self.library_albums()?)),
+            Request::Albums((_, count, offset)) if signed_in => Page::Albums(saved_albums(self.library_albums(count, offset)?)),
             Request::Artists if signed_in => Page::Artists(subscriptions(self.library_artists()?)),
-            Request::Songs((count, 0)) if signed_in => Page::Songs(self.after(block(api.library_songs(t)))?.into_iter().filter_map(song).take(count as usize).collect()),
+            Request::Songs((count, offset)) if signed_in => Page::Songs(self.library_songs(count, offset)?),
             Request::Starred if signed_in => {
                 let favorites = self.favorites()?;
                 let liked = songs(favorites.songs).into_iter().map(|s| Song { starred: true, ..s }).collect();
@@ -699,17 +740,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                 let r = block(self.open.api.add_to_playlist(&Wire(&self.host), raw(&id)?, &videos(&songs)?));
                 self.after(r)
             }
-            Change::RemoveFromPlaylist((id, index)) => {
-                self.fresh()?;
-                let list = raw(&id)?;
-                let r = block(self.open.api.playlist(&Wire(&self.host), list));
-                // nori's list leaves the live videos out: the index counts the rest.
-                let Some(song) = self.after(r)?.songs.into_iter().filter(|s| !s.live).nth(index as usize) else {
-                    return Err(Error { kind: ErrorKind::NotFound, detail: format!("no song {index} in the playlist") });
-                };
-                let r = block(self.open.api.remove_from_playlist(&Wire(&self.host), list, &song));
-                self.after(r)
-            }
+            Change::RemoveFromPlaylist((id, index)) => self.change_row(&id, None, index, None),
             Change::RenamePlaylist((id, name)) => {
                 self.fresh()?;
                 let r = block(self.open.api.rename_playlist(&Wire(&self.host), raw(&id)?, &name));
@@ -823,7 +854,7 @@ const MANIFEST: Manifest = Manifest {
     ..Manifest::new("fm.nori.youtube-music")
 };
 
-nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider, account, listening);
+nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider, account, listening, playlist_rows);
 
 #[cfg(test)]
 mod tests;
