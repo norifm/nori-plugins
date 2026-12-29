@@ -129,7 +129,7 @@ REPO = "https://github.com/norifm/nori-plugins"
 # nori's `section::CATEGORIES`, in the order the SDK writes them.
 CATEGORIES = ["service", "device", "playback", "other"]
 # nori's `POINTS`, in the order of its manifest's bits.
-POINTS = ["lifecycle", "hooks", "provider", "sound-stage", "preparation", "automix", "deciders", "slots", "device-control", "lyrics", "scrobbler", "notification", "account", "onboard-eq", "listening", "library-index", "playlist-rows"]
+POINTS = ["lifecycle", "hooks", "provider", "sound-stage", "preparation", "automix", "deciders", "slots", "device-control", "lyrics", "scrobbler", "notification", "account", "onboard-eq", "listening", "library-index", "playlist-rows", "receiver"]
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]

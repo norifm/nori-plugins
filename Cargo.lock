@@ -408,6 +408,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "music-assistant"
+version = "0.1.0"
+dependencies = [
+ "nori-plugin-sdk",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,8 +425,8 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "nori-plugin-sdk"
-version = "1.4.0-beta.3"
-source = "git+https://github.com/norifm/nori#6a0775a145504df02d33f796fb3eb7009033aa6d"
+version = "1.4.0-beta.4"
+source = "git+https://github.com/norifm/nori#8e542aa5373f380142156639438f54b16d3927d4"
 dependencies = [
  "wit-bindgen",
  "wit-parser",
