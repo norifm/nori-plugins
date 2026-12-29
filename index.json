@@ -237,6 +237,13 @@
       "id": "fm.nori.soundcloud",
       "versions": [
         {
+          "version": "0.9.2",
+          "api": 10,
+          "released": "2026-12-29",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/soundcloud-0.9.2/soundcloud-0.9.2.noriplugin",
+          "sha256": "c143e54adc8a1f48544c5ddd32a096dda85f32e0c70c23aaf50d19c9f9ca935f"
+        },
+        {
           "version": "0.9.0",
           "api": 10,
           "released": "2026-12-26",
@@ -330,10 +337,10 @@
       ],
       "name": "SoundCloud",
       "about": "Search and play SoundCloud. Best effort: SoundCloud can stop it working at any time. Sign in to see your likes, your playlists and your stream.",
-      "source": "https://github.com/norifm/nori-plugins/tree/soundcloud-0.9.0/soundcloud",
+      "source": "https://github.com/norifm/nori-plugins/tree/soundcloud-0.9.2/soundcloud",
       "points": [
         "provider",
-        "onboard-eq"
+        "account"
       ],
       "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/soundcloud/README.md",
       "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/soundcloud/icon.png",
