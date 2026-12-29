@@ -4,6 +4,13 @@
       "id": "community.music-assistant",
       "versions": [
         {
+          "version": "0.1.1",
+          "api": 10,
+          "released": "2026-12-29",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/music-assistant-0.1.1/music-assistant-0.1.1.noriplugin",
+          "sha256": "c646446581358562c3ef35360c0889cd5d48fa3040516ce49225f404a0c57ef4"
+        },
+        {
           "version": "0.1.0",
           "api": 10,
           "released": "2026-12-29",
@@ -13,12 +20,13 @@
       ],
       "name": "Music Assistant",
       "about": "Browse Music Assistant and play on connected speakers or groups. Listen here with Sendspin on supported nori builds.",
-      "source": "https://github.com/norifm/nori-plugins/tree/music-assistant-0.1.0/music-assistant",
+      "source": "https://github.com/norifm/nori-plugins/tree/music-assistant-0.1.1/music-assistant",
       "points": [
         "lifecycle",
         "hooks",
         "provider",
         "account",
+        "playlist-rows",
         "receiver"
       ],
       "imports": [
