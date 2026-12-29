@@ -141,6 +141,86 @@ fn a_track_is_a_song_only_when_it_plays_whole() {
 }
 
 #[test]
+fn search_skips_unrequested_kinds_and_always_lists_playlists() {
+    let fake = Fake::default();
+    fake.api("/search/tracks?q=lo&limit=1", &page(&[track(1, "ALLOW", &[mp3()])]));
+    fake.api("/search/users?q=lo&limit=1", &page(&[r#"{"id":7,"username":"maker"}"#.into()]));
+    fake.api("/search/playlists_without_albums?q=lo&limit=10", &page(&[r#"{"id":42,"title":"Mix"}"#.into()]));
+    let mut p = plugin(fake);
+    for (songs, artists) in [(1, 0), (0, 1), (0, 0)] {
+        p.host.asked.borrow_mut().clear();
+        let Ok(Page::Found(f)) = p.read(Request::Search(("lo".into(), songs, 0, artists))) else { panic!("found") };
+        assert_eq!((f.songs.len(), f.albums.len(), f.artists.len()), (songs as usize, 0, artists as usize));
+        assert_eq!(f.playlists[0].id, "sc-s42");
+        let searches = p.host.asked.borrow().iter().filter(|(_, url, _)| url.contains("/search/")).count();
+        assert_eq!(searches, (songs + artists + 1) as usize);
+    }
+}
+
+#[test]
+fn an_artists_page_and_about_share_one_user_request_in_either_order() {
+    for about_first in [false, true] {
+        let fake = Fake::default();
+        fake.api("/users/7", r#"{"id":7,"username":"maker","description":"Bio"}"#);
+        fake.api("/users/7/albums?limit=50", &page(&[]));
+        fake.api("/users/7/tracks?limit=50", &page(&[track(1, "ALLOW", &[mp3()])]));
+        let mut p = plugin(fake);
+        for about in [about_first, !about_first] {
+            if about {
+                let Ok(Page::About(info)) = p.read(Request::ArtistAbout("sc-u7".into())) else { panic!("about") };
+                assert_eq!(info.biography.as_deref(), Some("Bio"));
+            } else {
+                let Ok(Page::Artist(page)) = p.read(Request::Artist("sc-u7".into())) else { panic!("artist") };
+                assert_eq!(page.artist.name, "maker");
+                assert_eq!(page.top_songs[0].id, "sc-t1");
+            }
+        }
+        let requests = p.host.asked.borrow().iter().filter(|(_, url, _)| url.contains("/users/7")).count();
+        assert_eq!(requests, 3);
+        p.host.api("/users/7", r#"{"id":7,"description":"Updated"}"#);
+        let Ok(Page::About(info)) = p.read(Request::ArtistAbout("sc-u7".into())) else { panic!("about") };
+        assert_eq!(info.biography.as_deref(), Some("Updated"));
+    }
+}
+
+#[test]
+fn an_artist_refresh_or_expired_read_fetches_the_user_again() {
+    let mut p = plugin(Fake::default());
+    p.host.api("/users/7", r#"{"id":7,"description":"First"}"#);
+    p.host.api("/users/7/albums?limit=50", &page(&[]));
+    p.host.api("/users/7/tracks?limit=50", &page(&[]));
+    assert!(p.read(Request::ArtistAbout("sc-u7".into())).is_ok());
+    p.host.api("/users/7", r#"{"id":7,"description":"Second"}"#);
+    let Ok(Page::About(info)) = p.read(Request::ArtistAbout("sc-u7".into())) else { panic!("about") };
+    assert_eq!(info.biography.as_deref(), Some("Second"));
+
+    p.open.artist.as_mut().unwrap().at -= std::time::Duration::from_secs(61);
+    p.host.api("/users/7", r#"{"id":7,"username":"Third"}"#);
+    let Ok(Page::Artist(page)) = p.read(Request::Artist("sc-u7".into())) else { panic!("artist") };
+    assert_eq!(page.artist.name, "Third");
+}
+
+#[test]
+fn an_artists_details_stay_with_the_artist_profile_and_session() {
+    let mut p = plugin(Fake::default());
+    p.host.api("/users/7", r#"{"id":7,"description":"First"}"#);
+    p.host.api("/users/7/albums?limit=50", &page(&[]));
+    p.host.api("/users/7/tracks?limit=50", &page(&[]));
+    p.host.api("/me", r#"{"id":99,"username":"listener"}"#);
+    assert!(p.read(Request::Artist("sc-u7".into())).is_ok());
+    assert!(p.read(Request::ArtistAbout("sc-u8".into())).is_err());
+    assert!(p.read(Request::Artist("sc-u7".into())).is_ok());
+    p.open(Profile { id: "p2".into(), name: String::new(), address: String::new(), user: String::new(), password: String::new(), api_key: String::new() });
+    p.host.api("/users/7", r#"{"id":7,"description":"Second"}"#);
+    let Ok(Page::About(info)) = p.read(Request::ArtistAbout("sc-u7".into())) else { panic!("about") };
+    assert_eq!(info.biography.as_deref(), Some("Second"));
+    p.sign_in("2-123-abc".into());
+    p.host.api("/users/7", r#"{"id":7,"username":"Third"}"#);
+    let Ok(Page::Artist(page)) = p.read(Request::Artist("sc-u7".into())) else { panic!("artist") };
+    assert_eq!(page.artist.name, "Third");
+}
+
+#[test]
 fn a_song_plays_from_the_best_stream_still_served() {
     let fake = Fake::default();
     fake.api("/tracks/1", &track(1, "ALLOW", &[mp3(), opus(), aac()]));

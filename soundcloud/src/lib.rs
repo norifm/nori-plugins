@@ -13,6 +13,8 @@
 mod api;
 mod host;
 
+use std::time::{Duration, Instant};
+
 use nori_plugin_sdk::http::{self, Method};
 use nori_plugin_sdk::provider::{
     AccountState, AlbumSort, Change, CodeCheck, Field, FieldSpec, LibrarySection, Page, Profile, ProfileRules, ProviderInfo, Request, SignInCode, SignInResult, SignInWay, StarKind, StreamSource, StreamUse,
@@ -204,12 +206,25 @@ fn joined(shelves: Vec<Shelf>) -> Vec<Shelf> {
     home
 }
 
-/// The profile open: its id, its session, and the site's client id once known.
+#[derive(Clone, Copy, PartialEq)]
+enum ArtistPart {
+    Page,
+    About,
+}
+
+/// An artist's page and biography each need the same user. Keep it for the other read only.
+struct ArtistRead {
+    user: User,
+    part: ArtistPart,
+    at: Instant,
+}
+
 #[derive(Default)]
 struct Open {
     profile: String,
     session: Option<Session>,
     client_id: Option<String>,
+    artist: Option<ArtistRead>,
 }
 
 /// The SoundCloud provider, over nori's imports or a test's.
@@ -230,6 +245,7 @@ impl<H: Host> SoundCloud<H> {
             Some(s) => self.host.set(&key, &serde_json::to_vec(s).unwrap_or_default()),
             None => self.host.remove(&key),
         }
+        self.open.artist = None;
         self.open.session = session;
     }
 
@@ -408,28 +424,65 @@ impl<H: Host> SoundCloud<H> {
     }
 
     fn search(&mut self, query: &str, songs: u32, albums: u32, artists: u32) -> Result<Found, Error> {
+        fn results<T: DeserializeOwned>(answers: &[Vec<u8>], index: Option<usize>) -> Result<Vec<T>, Error> {
+            let Some(i) = index else { return Ok(Vec::new()) };
+            Ok(parse::<Collection<T>>(&answers[i])?.collection)
+        }
+
         let q = api::escape(query);
-        let at = |what: &str, limit: u32| format!("/search/{what}?q={q}&limit={}", limit.max(1));
-        let paths = [at("tracks", songs), at("albums", albums), at("users", artists), at("playlists_without_albums", 10)];
+        let mut paths = Vec::with_capacity(4);
+        let mut add = |what: &str, limit: u32| {
+            if limit == 0 {
+                return None;
+            }
+            let index = paths.len();
+            paths.push(format!("/search/{what}?q={q}&limit={limit}"));
+            Some(index)
+        };
+        let tracks = add("tracks", songs);
+        let releases = add("albums", albums);
+        let users = add("users", artists);
+        let playlists = add("playlists_without_albums", 10);
         let answers = self.ask_all(Method::Get, &paths)?;
-        let tracks: Collection<Track> = parse(&answers[0])?;
-        let albums_found: Collection<Set> = parse(&answers[1])?;
-        let users: Collection<User> = parse(&answers[2])?;
-        let sets: Collection<Set> = parse(&answers[3])?;
         Ok(Found {
-            songs: api::songs(&tracks.collection).into_iter().take(songs as usize).collect(),
-            albums: api::albums_of(&albums_found.collection).into_iter().take(albums as usize).collect(),
-            artists: users.collection.iter().take(artists as usize).map(User::artist).collect(),
-            playlists: sets.collection.iter().map(Set::playlist).collect(),
+            songs: api::songs(&results::<Track>(&answers, tracks)?).into_iter().take(songs as usize).collect(),
+            albums: api::albums_of(&results::<Set>(&answers, releases)?).into_iter().take(albums as usize).collect(),
+            artists: results::<User>(&answers, users)?.iter().take(artists as usize).map(User::artist).collect(),
+            playlists: results::<Set>(&answers, playlists)?.iter().map(Set::playlist).collect(),
         })
     }
 
-    fn artist(&mut self, n: u64) -> Result<(User, Vec<Set>, Vec<Track>), Error> {
-        let answers = self.ask_all(Method::Get, &[format!("/users/{n}"), format!("/users/{n}/albums?limit=50"), format!("/users/{n}/tracks?limit=50")])?;
-        let user: User = parse(&answers[0])?;
-        let albums: Collection<Set> = parse(&answers[1])?;
-        let tracks: Collection<Track> = parse(&answers[2])?;
-        Ok((user, albums.collection, tracks.collection))
+    fn artist(&mut self, n: u64, part: ArtistPart) -> Result<Page, Error> {
+        let kept = self.open.artist.take().filter(|a| a.user.id == n && a.part != part && a.at.elapsed() < Duration::from_secs(60));
+        if let (ArtistPart::About, Some(previous)) = (part, &kept) {
+            return Ok(Page::About(previous.user.about()));
+        }
+        let fetch_user = kept.is_none();
+        let mut paths = Vec::with_capacity(3);
+        if fetch_user {
+            paths.push(format!("/users/{n}"));
+        }
+        if part == ArtistPart::Page {
+            paths.push(format!("/users/{n}/albums?limit=50"));
+            paths.push(format!("/users/{n}/tracks?limit=50"));
+        }
+        let answers = self.ask_all(Method::Get, &paths)?;
+        let (user, details) = match kept {
+            Some(previous) => (previous.user, &answers[..]),
+            None => (parse::<User>(&answers[0])?, &answers[1..]),
+        };
+        let page = match part {
+            ArtistPart::About => Page::About(user.about()),
+            ArtistPart::Page => {
+                let albums: Collection<Set> = parse(&details[0])?;
+                let tracks: Collection<Track> = parse(&details[1])?;
+                Page::Artist(user.page(&albums.collection, &tracks.collection))
+            }
+        };
+        if fetch_user {
+            self.open.artist = Some(ArtistRead { user, part, at: Instant::now() });
+        }
+        Ok(page)
     }
 
     /// Home: signed in, the account's plays, Discover made for it, its stream, playlists and likes;
@@ -541,7 +594,7 @@ impl<H: Host> Provider for SoundCloud<H> {
 
     fn open(&mut self, profile: Profile) {
         let session = stored(&self.host, &profile.id);
-        self.open = Open { profile: profile.id, session, client_id: None };
+        self.open = Open { profile: profile.id, session, ..Default::default() };
     }
 
     fn read(&mut self, request: Request) -> Result<Page, Error> {
@@ -568,11 +621,8 @@ impl<H: Host> Provider for SoundCloud<H> {
                 }
                 Page::Playlist(page)
             }
-            Request::Artist(id) => {
-                let (user, albums, tracks) = self.artist(id_of(&id, 'u')?)?;
-                Page::Artist(user.page(&albums, &tracks))
-            }
-            Request::ArtistAbout(id) => Page::About(self.ask::<User>(format!("/users/{}", id_of(&id, 'u')?))?.about()),
+            Request::Artist(id) => self.artist(id_of(&id, 'u')?, ArtistPart::Page)?,
+            Request::ArtistAbout(id) => self.artist(id_of(&id, 'u')?, ArtistPart::About)?,
             _ => Page::None,
         })
     }

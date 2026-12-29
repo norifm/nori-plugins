@@ -152,12 +152,19 @@ fn a_refused_token_is_found_again_once() {
 
     // Refused twice: a failure, and the token isn't looked for again for a while.
     c.artwork_failed(song(), 404);
-    c.answer(&[(200, &search()), (401, ""), (200, PAGE), (200, &script), (401, "")]);
+    c.answer(&[(200, &search()), (401, ""), (200, PAGE), (200, &script), (403, "")]);
     assert_eq!(looped(&mut c), None);
     assert_eq!(c.asked(), 10);
-    c.answer(&[(200, &search()), (401, "")]);
+    assert!(c.host.get(TOKEN_KEY).is_none());
+    // A previous install may have left the refused token in the store.
+    c.host.set(TOKEN_KEY, b"refused");
     assert_eq!(looped(&mut c), None);
-    assert_eq!(c.asked(), 12);
+    assert_eq!(c.asked(), 10);
+    c.host.now.set(NOW + TOKEN_RETRY_S);
+    c.answer(&[(200, &search()), (200, PAGE), (200, &script), (200, ALBUM)]);
+    assert_eq!(looped(&mut c), Some(VIDEO.into()));
+    assert_eq!(c.asked(), 14);
+    assert!(c.host.get(TOKEN_FAILED_KEY).is_none());
 }
 
 #[test]
@@ -168,9 +175,13 @@ fn a_missing_token_waits_before_the_scripts_are_read_again() {
     assert!(c.host.get("album|al-1|").is_none());
 
     c.host.now.set(NOW + TOKEN_RETRY_S - 1);
-    c.answer(&[(200, &search())]);
     assert_eq!(looped(&mut c), None);
-    assert_eq!(c.asked(), 4);
+    let other = Song { album_id: Some("al-2".into()), ..song() };
+    assert!(c.artwork(other.clone()).is_none());
+    assert!(c.host.get(&album_key(&other)).is_none());
+    c.host.set(&album_key(&other), format!("video {VIDEO}").as_bytes());
+    assert!(matches!(c.artwork(other), Some(Sleeve::Loop(_))));
+    assert_eq!(c.asked(), 3);
 
     c.host.now.set(NOW + TOKEN_RETRY_S);
     let script = format!(r#"x="{}""#, web_token());

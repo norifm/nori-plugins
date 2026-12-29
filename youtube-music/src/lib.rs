@@ -8,9 +8,10 @@
 mod account;
 mod channel;
 mod host;
+mod library;
 mod playback;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use innertube_music as yt;
@@ -95,7 +96,7 @@ fn song(s: yt::Song) -> Option<Song> {
     if s.live {
         return None;
     }
-    let artists: Vec<ArtistRef> = s.artists.iter().map(|a| ArtistRef { id: Some(id(&a.id)), name: a.name.clone() }).collect();
+    let artists: Vec<ArtistRef> = s.artists.into_iter().map(|a| ArtistRef { id: Some(id(&a.id)), name: a.name }).collect();
     let (album, album_id) = s.album.map_or((String::new(), None), |a| (a.name, Some(id(&a.id))));
     Some(Song {
         id: id(&s.video_id),
@@ -164,12 +165,17 @@ fn cover(thumbnail: &str) -> String {
     yt::thumbnail_url(thumbnail, MARK).replace(&MARK.to_string(), "{size}")
 }
 
-fn found(r: yt::SearchResults, songs_asked: u32, albums: u32, artists: u32) -> Found {
+/// Only copy rows the caller will see. A live row does not use up a place.
+fn first_songs(rows: &[yt::Song], count: u32) -> Vec<Song> {
+    rows.iter().filter(|s| !s.live).take(count as usize).cloned().filter_map(song).collect()
+}
+
+fn found(r: &yt::SearchResults, songs: u32, albums: u32, artists: u32) -> Found {
     Found {
-        songs: songs(r.songs).into_iter().take(songs_asked as usize).collect(),
-        albums: r.albums.into_iter().take(albums as usize).map(album).collect(),
-        artists: r.artists.into_iter().take(artists as usize).map(artist).collect(),
-        playlists: r.playlists.into_iter().map(|p| playlist(p, &[])).collect(),
+        songs: first_songs(&r.songs, songs),
+        albums: r.albums.iter().take(albums as usize).cloned().map(album).collect(),
+        artists: r.artists.iter().take(artists as usize).cloned().map(artist).collect(),
+        playlists: r.playlists.iter().cloned().map(|p| playlist(p, &[])).collect(),
     }
 }
 
@@ -229,14 +235,16 @@ fn saved_playlist(l: yt::Playlist) -> Playlist {
     p
 }
 
-/// A playlist's page, which says whether it is the account's own: any other names who made it.
 fn playlist_page(p: yt::PlaylistPage) -> PlaylistPage {
-    let songs = songs(p.songs);
-    let own = p.playlist.own;
-    let mut playlist = playlist(p.playlist, &songs);
+    playlist_with(p.playlist, p.saved, songs(p.songs))
+}
+
+/// A playlist's page, which says whether it is the account's own: any other names who made it.
+fn playlist_with(header: yt::Playlist, saved: Option<bool>, songs: Vec<Song>) -> PlaylistPage {
+    let own = header.own;
+    let mut playlist = playlist(header, &songs);
     playlist.owner = if own { None } else { playlist.owner.or_else(|| Some(YOUTUBE.to_string())) };
-    // Whether it is saved to the library, where its page offers that (not the account's own).
-    playlist.starred = if own { None } else { p.saved };
+    playlist.starred = if own { None } else { saved };
     PlaylistPage { playlist, songs }
 }
 
@@ -263,9 +271,12 @@ fn shelf(s: yt::Shelf) -> Option<Shelf> {
 struct Recent {
     searches: VecDeque<Search>,
     radio: Option<(String, Instant, Vec<yt::Song>)>,
+    /// Complete rows from a page just opened, and direct song lookups.
+    tracks: VecDeque<(Instant, yt::Song)>,
 }
 
 const RECENT: Duration = Duration::from_secs(60);
+const RECENT_TRACKS: usize = 128;
 
 struct Search {
     query: String,
@@ -274,14 +285,35 @@ struct Search {
     results: yt::SearchResults,
 }
 
+/// A sparse card still needs the single-song lookup for its duration or credits.
+fn complete(s: &yt::Song) -> bool {
+    !s.live && !s.video && s.duration > 0 && s.album.is_some() && s.thumbnail.is_some() && !s.artists.is_empty()
+}
+
 impl Recent {
+    /// Keep a bounded prefix even for a playlist with thousands of songs.
+    fn keep_tracks<'a>(&mut self, rows: impl IntoIterator<Item = &'a yt::Song>) {
+        let now = Instant::now();
+        for row in rows.into_iter().take(RECENT_TRACKS).filter(|s| complete(s)) {
+            self.keep_song(row, now);
+        }
+    }
+
+    fn keep_song(&mut self, row: &yt::Song, now: Instant) {
+        if self.tracks.len() == RECENT_TRACKS {
+            self.tracks.pop_front();
+        }
+        self.tracks.push_back((now, row.clone()));
+    }
+
     fn song(&self, video: &str, now: Instant) -> Option<&yt::Song> {
-        self.radio.as_ref().filter(|(_, at, _)| now.duration_since(*at) < RECENT)
-            .and_then(|(_, _, rows)| rows.iter().find(|s| s.video_id == video))
+        self.tracks.iter().rev().take_while(|(at, _)| now.duration_since(*at) < RECENT)
+            .find_map(|(_, s)| (s.video_id == video).then_some(s))
+            .or_else(|| self.radio.as_ref().filter(|(_, at, _)| now.duration_since(*at) < RECENT)
+                .and_then(|(_, _, rows)| rows.iter().find(|s| s.video_id == video)))
             .or_else(|| self.searches.iter().rev().filter(|s| now.duration_since(s.at) < RECENT)
                 .flat_map(|s| &s.results.songs)
-                .find(|s| s.video_id == video && !s.live && !s.video && s.duration > 0
-                    && s.album.is_some() && s.thumbnail.is_some() && !s.artists.is_empty()))
+                .find(|s| s.video_id == video && complete(s)))
     }
 
     fn search(&self, query: &str, tracks_only: bool, now: Instant) -> Option<&yt::SearchResults> {
@@ -301,6 +333,7 @@ struct Open {
     rotation_failed: Option<u64>,
     streams: Streams,
     recent: Recent,
+    library: library::Library,
     /// The account's channels as last listed, which `choose-identity` picks from.
     channels: Vec<yt::Channel>,
     /// The half of an artist's page not yet handed to nori, which reads the page and its about part
@@ -315,18 +348,21 @@ struct Open {
 impl Open {
     fn forget_identity(&mut self) {
         self.streams = Streams::default();
+        self.written = Written::default();
+        self.card_art.clear();
         self.forget_pages();
     }
 
     fn forget_pages(&mut self) {
         self.recent = Recent::default();
+        self.library = library::Library::default();
         self.artist = None;
     }
+}
 
-    /// Keeps the art `cards` show.
-    fn keep_art(&mut self, cards: &[yt::Playlist]) {
-        self.card_art.extend(cards.iter().filter_map(|p| Some((p.id.clone(), p.thumbnail.clone()?))));
-    }
+/// Keep the art the cards show, including when revisiting a cached search.
+fn keep_art<'a>(art: &mut HashMap<String, String>, cards: impl IntoIterator<Item = &'a yt::Playlist>) {
+    art.extend(cards.into_iter().filter_map(|p| Some((p.id.clone(), p.thumbnail.clone()?))));
 }
 
 /// The account's playlists as changed here: YouTube lists a new playlist, a new name or a deletion
@@ -429,9 +465,11 @@ impl<H: Host + Sync> YouTube<H> {
         let (mut p, channel) = self.after(Ok(pages))?;
         // The videos of the artist's own channel are the artist's too; unfound, the page goes without them.
         if let Some(channel) = channel {
-            let videos: Vec<yt::Song> = channel.top_songs.into_iter().filter(|v| !p.top_songs.iter().any(|s| s.video_id == v.video_id)).collect();
+            let listed: HashSet<_> = p.top_songs.iter().map(|s| s.video_id.as_str()).collect();
+            let videos: Vec<_> = channel.top_songs.into_iter().filter(|v| !listed.contains(v.video_id.as_str())).collect();
             p.top_songs.extend(videos);
         }
+        self.open.recent.keep_tracks(&p.top_songs);
         let (page, about) = artist_page(p);
         self.open.artist = Some(ArtistHalf { id: id.to_string(), rest: Rest::About(about), at });
         Ok(page)
@@ -449,11 +487,14 @@ impl<H: Host + Sync> YouTube<H> {
         Ok(about)
     }
 
-    fn search(&mut self, query: &str, songs: u32, albums: u32, artists: u32) -> Result<yt::SearchResults, Error> {
+    fn search(&mut self, query: &str, songs: u32, albums: u32, artists: u32) -> Result<Found, Error> {
         let tracks_only = albums == 0 && artists == 0;
         let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let page = |r: &yt::SearchResults| found(r, songs, albums, artists);
         if let Some(results) = self.open.recent.search(&key, tracks_only, Instant::now()) {
-            return Ok(results.clone());
+            let shown = page(results);
+            keep_art(&mut self.open.card_art, &results.playlists);
+            return Ok(shown);
         }
         let (api, wire) = (&self.open.api, &Wire(&self.host));
         let answer = if tracks_only {
@@ -461,27 +502,57 @@ impl<H: Host + Sync> YouTube<H> {
         } else if songs == 0 {
             block(api.search(wire, query))
         } else {
-            block(api.search_progressive(wire, query, |r| self.host.show_search(&found(r, songs, albums, artists))))
+            block(api.search_progressive(wire, query, |r| self.host.show_search(&page(&r))))
         };
         let results = self.after(answer)?;
+        keep_art(&mut self.open.card_art, &results.playlists);
+        let shown = page(&results);
         let searches = &mut self.open.recent.searches;
         if searches.len() == 8 {
             searches.pop_front();
         }
-        searches.push_back(Search { query: key, at: Instant::now(), tracks_only, results: results.clone() });
-        Ok(results)
+        searches.push_back(Search { query: key, at: Instant::now(), tracks_only, results });
+        Ok(shown)
     }
 
-    fn radio(&mut self, id: &str) -> Result<Vec<yt::Song>, Error> {
+    fn playlist(&mut self, list: &str) -> Result<PlaylistPage, Error> {
+        let art = self.open.card_art.get(list).cloned();
+        let name = self.open.written.name(list, Instant::now());
+        let shown = |mut header: yt::Playlist| {
+            header.thumbnail = art.clone().or(header.thumbnail);
+            header.title = name.clone().unwrap_or(header.title);
+            header
+        };
+        // Between previews innertube only appends rows. Count its input, including
+        // live rows we skip, so repeated videos keep their places.
+        let (mut read, mut rows) = (0, Vec::new());
+        let part = |p: &yt::PlaylistPage| {
+            rows.extend(p.songs[read..].iter().cloned().filter_map(song));
+            read = p.songs.len();
+            let page = playlist_with(shown(p.playlist.clone()), p.saved, std::mem::take(&mut rows));
+            self.host.show_playlist(&page);
+            rows = page.songs;
+        };
+        let answer = block(self.open.api.playlist_in_parts(&Wire(&self.host), list, part));
+        // The final answer fills in missing lengths and credits even on earlier pages.
+        drop(rows);
+        let mut page = self.after(answer)?;
+        self.open.recent.keep_tracks(&page.songs);
+        page.playlist = shown(page.playlist);
+        Ok(playlist_page(page))
+    }
+
+    fn radio(&mut self, id: &str, count: u32) -> Result<Vec<Song>, Error> {
         let video = raw(id)?;
         if let Some((seed, at, songs)) = &self.open.recent.radio {
             if seed == video && at.elapsed() < RECENT {
-                return Ok(songs.clone());
+                return Ok(first_songs(songs, count));
             }
         }
         let songs = self.after(block(self.open.api.radio(&Wire(&self.host), video)))?;
-        self.open.recent.radio = Some((video.to_string(), Instant::now(), songs.clone()));
-        Ok(songs)
+        let shown = first_songs(&songs, count);
+        self.open.recent.radio = Some((video.to_string(), Instant::now(), songs));
+        Ok(shown)
     }
 }
 
@@ -531,35 +602,30 @@ impl<H: Host + Sync> Provider for YouTube<H> {
         let signed_in = self.signed_in();
         let (api, t) = (&self.open.api, &Wire(&self.host));
         Ok(match request {
-            Request::SimilarSongs((id, count)) => Page::Songs(songs(self.radio(&id)?).into_iter().take(count as usize).collect()),
+            Request::SimilarSongs((id, count)) => Page::Songs(self.radio(&id, count)?),
             Request::Song(id) => {
                 let video = raw(&id)?;
                 let found = match self.open.recent.song(video, Instant::now()) {
                     Some(row) => Some(row.clone()),
-                    None => self.after(block(api.song(t, video)))?,
+                    None => {
+                        let found = self.after(block(api.song(t, video)))?;
+                        if let Some(s) = found.as_ref().filter(|s| !s.live && s.duration > 0) {
+                            self.open.recent.keep_song(s, Instant::now());
+                        }
+                        found
+                    }
                 };
                 Page::OneSong(found.and_then(song))
             }
-            Request::Search((query, songs, albums, artists)) => {
-                let r = self.search(&query, songs, albums, artists)?;
-                self.open.keep_art(&r.playlists);
-                Page::Found(found(r, songs, albums, artists))
+            Request::Search((query, songs, albums, artists)) => Page::Found(self.search(&query, songs, albums, artists)?),
+            Request::Album(id) => {
+                let page = self.after(block(api.album(t, raw(&id)?)))?;
+                self.open.recent.keep_tracks(&page.songs);
+                Page::Album(album_page(page))
             }
-            Request::Album(id) => Page::Album(album_page(self.after(block(api.album(t, raw(&id)?)))?)),
             Request::Artist(id) => Page::Artist(self.artist(&id)?),
             Request::ArtistAbout(id) => Page::About(self.artist_about(&id)?),
-            // A long playlist comes a page per request, one after another: what came shows meanwhile.
-            Request::Playlist(id) => {
-                let art = self.open.card_art.get(raw(&id)?).cloned();
-                let name = self.open.written.name(raw(&id)?, Instant::now());
-                let shown = |mut p: yt::PlaylistPage| {
-                    p.playlist.thumbnail = art.clone().or(p.playlist.thumbnail);
-                    p.playlist.title = name.clone().unwrap_or(p.playlist.title);
-                    playlist_page(p)
-                };
-                let part = |p: &yt::PlaylistPage| self.host.show_playlist(&shown(p.clone()));
-                Page::Playlist(shown(self.after(block(api.playlist_in_parts(t, raw(&id)?, part)))?))
-            }
+            Request::Playlist(id) => Page::Playlist(self.playlist(raw(&id)?)?),
             Request::HomeFeed => {
                 let country = self.host.home_country().filter(|&i| i != 0).and_then(|i| COUNTRIES.get(i as usize)).copied();
                 let filter = self.host.home_filter();
@@ -569,24 +635,23 @@ impl<H: Host + Sync> Provider for YouTube<H> {
                     filters.retain(|(_, label)| label != "Podcasts");
                     self.host.offer_filters(&filters);
                 }
-                for s in &shelves {
-                    let cards = s.items.iter().filter_map(|i| if let yt::Item::Playlist(p) = i { Some(p.clone()) } else { None }).collect::<Vec<_>>();
-                    self.open.keep_art(&cards);
-                }
+                let items = shelves.iter().flat_map(|s| &s.items);
+                keep_art(&mut self.open.card_art, items.clone().filter_map(|i| if let yt::Item::Playlist(p) = i { Some(p) } else { None }));
+                self.open.recent.keep_tracks(items.filter_map(|i| if let yt::Item::Song(s) = i { Some(s) } else { None }));
                 Page::Feed(shelves.into_iter().filter_map(shelf).collect())
             }
             // "Episodes for Later" holds podcasts, which nori doesn't play.
             Request::Playlists if signed_in => {
-                let lists = self.after(block(api.library_playlists(t)))?;
-                self.open.keep_art(&lists);
+                let lists = self.library_playlists()?;
+                keep_art(&mut self.open.card_art, &lists);
                 let lists = self.open.written.lists(lists, Instant::now());
                 Page::Playlists(lists.into_iter().filter(|p| p.id != EPISODES).map(saved_playlist).collect())
             }
-            Request::Albums((_, _, 0)) if signed_in => Page::Albums(saved_albums(self.after(block(api.library_albums(t)))?)),
-            Request::Artists if signed_in => Page::Artists(subscriptions(self.after(block(api.library_artists(t)))?)),
-            Request::Songs((count, 0)) if signed_in => Page::Songs(songs(self.after(block(api.library_songs(t)))?).into_iter().take(count as usize).collect()),
+            Request::Albums((_, _, 0)) if signed_in => Page::Albums(saved_albums(self.library_albums()?)),
+            Request::Artists if signed_in => Page::Artists(subscriptions(self.library_artists()?)),
+            Request::Songs((count, 0)) if signed_in => Page::Songs(self.after(block(api.library_songs(t)))?.into_iter().filter_map(song).take(count as usize).collect()),
             Request::Starred if signed_in => {
-                let favorites = self.after(block(api.favorites(t)))?;
+                let favorites = self.favorites()?;
                 let liked = songs(favorites.songs).into_iter().map(|s| Song { starred: true, ..s }).collect();
                 Page::Found(Found { songs: liked, albums: saved_albums(favorites.albums), artists: subscriptions(favorites.artists), playlists: favorites.playlists.into_iter().map(saved_playlist).collect() })
             }

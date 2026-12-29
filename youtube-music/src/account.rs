@@ -67,6 +67,7 @@ impl<H: Host + Sync> YouTube<H> {
             None => self.host.remove(&key),
         }
         if self.signed_in() != kept.as_ref().is_some_and(|k| !k.ended) {
+            self.open.channels.clear();
             self.open.forget_identity();
         }
         self.open.kept = kept;
@@ -88,16 +89,21 @@ impl<H: Host + Sync> YouTube<H> {
     }
 
     pub(crate) fn fresh_session(&mut self, now: u64) {
-        let Some(mut kept) = self.open.kept.clone() else { return };
+        let Some(kept) = &self.open.kept else { return };
         if kept.ended {
-            return self.recheck(kept);
+            if !self.open.rechecked {
+                self.recheck(kept.clone());
+            }
+            return;
         }
         let last = self.open.rotation_failed.map_or(kept.rotated_at, |f| f.max(kept.rotated_at));
         if !yt::auth::rotation_due(last, now) {
             return;
         }
+        let mut kept = kept.clone();
         if let Some(newer) = stored(&self.host, &self.open.profile).filter(|l| *l != kept) {
             self.open.api.set_cookies((!newer.ended).then(|| yt::Cookies::parse(&newer.cookies)));
+            self.open.channels.clear();
             self.open.forget_identity();
             self.open.kept = Some(newer.clone());
             if newer.ended || !yt::auth::rotation_due(newer.rotated_at, now) {
@@ -125,9 +131,7 @@ impl<H: Host + Sync> YouTube<H> {
 
     /// An ended session's cookies asked about once: still the account's, it is signed in again.
     fn recheck(&mut self, kept: Kept) {
-        if std::mem::replace(&mut self.open.rechecked, true) {
-            return;
-        }
+        self.open.rechecked = true;
         // Asked apart: the profile's own calls stay a visitor's unless YouTube takes the cookies.
         let probe = yt::InnerTube::default();
         probe.set_cookies(Some(yt::Cookies::parse(&kept.cookies)));
@@ -154,13 +158,14 @@ impl<H: Host + Sync> YouTube<H> {
         if let Some(visitor) = self.open.api.take_new_visitor() {
             self.host.set(&visitor_key(&self.open.profile), visitor.as_bytes());
         }
-        if let Some(kept) = self.open.kept.clone().filter(|k| !k.ended) {
+        if let Some(kept) = self.open.kept.as_ref().filter(|k| !k.ended) {
             if matches!(r, Err(yt::Error::SignedOut)) {
+                let kept = kept.clone();
                 let cookies = self.open.api.cookies().map_or(kept.cookies, |c| c.header());
                 self.open.api.set_cookies(None);
                 self.keep(Some(Kept { cookies, ended: true, ..kept }));
             } else if let Some(changed) = self.open.api.take_changed() {
-                self.keep(Some(Kept { cookies: changed.header(), ..kept }));
+                self.keep(Some(Kept { cookies: changed.header(), ..kept.clone() }));
             }
         }
         r.map_err(error)
@@ -211,8 +216,20 @@ impl<H: Host + Sync> YouTube<H> {
             return Some(id);
         }
         self.fresh().ok()?;
-        let r = block(self.open.api.channels(&Wire(&self.host)));
-        let id = self.after(r).ok()?.into_iter().find_map(|c| c.account_id)?;
+        let id = match self.open.channels.iter().find_map(|c| c.account_id.clone()) {
+            Some(id) => id,
+            None => {
+                let r = block(self.open.api.channels(&Wire(&self.host)));
+                let mut list = self.after(r).ok()?;
+                let id = list.iter().find_map(|c| c.account_id.clone())?;
+                // Reuse the pictures, but never reorder a channel picker already on screen.
+                if self.open.channels.is_empty() {
+                    list.sort_by_key(|c| c.page_id.is_some());
+                    self.open.channels = list;
+                }
+                id
+            }
+        };
         let kept = self.open.kept.clone()?;
         self.keep(Some(Kept { account: Some(id.clone()), ..kept }));
         Some(id)
