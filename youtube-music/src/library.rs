@@ -68,11 +68,12 @@ impl<H: Host + Sync> YouTube<H> {
         let mut first = saved.is_none();
         let mut skip = if first { offset } else { 0 };
         let mut seen = saved.map(|page| page.seen.clone()).unwrap_or_default();
-        let mut pages = 0;
+        // Downloads read the entire account. Limit pages without progress,
+        // not the number of pages a large library can have.
+        let mut empty_pages = 0;
         while rows.len() < count && (first || next.is_some()) {
-            pages += 1;
-            if pages > yt::LIBRARY_PAGES {
-                return Err(Error { kind: ErrorKind::Parse, detail: "YouTube did not finish the song list".into() });
+            if empty_pages >= yt::LIBRARY_PAGES {
+                return Err(Error { kind: ErrorKind::Parse, detail: "YouTube returned only empty song pages".into() });
             }
             let answer = block(self.open.api.library_songs_page(&Wire(&self.host), next.as_deref()));
             let (songs, after) = self.after(answer)?;
@@ -82,6 +83,7 @@ impl<H: Host + Sync> YouTube<H> {
             first = false;
             next = after;
             let visible = crate::songs(songs);
+            empty_pages = if visible.is_empty() { empty_pages + 1 } else { 0 };
             let discard = skip.min(visible.len());
             rows.extend(visible.into_iter().skip(discard));
             skip -= discard;

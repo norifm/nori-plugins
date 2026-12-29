@@ -338,7 +338,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music#5ec7126f78b3b9d86281cce57fb040bfef3cac62"
+source = "git+https://github.com/filipton/innertube-music#01006c1beccc5d8a1230fd834bc6c41fc5805976"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

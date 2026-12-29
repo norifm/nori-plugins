@@ -1082,8 +1082,7 @@ fn json_response(value: serde_json::Value) -> yt::Response {
     yt::Response { status: 200, body: value.to_string().into_bytes(), set_cookies: Vec::new() }
 }
 
-#[test]
-fn library_pages_span_youtube_continuations_and_retry_after_an_interruption() {
+fn long_library() -> Vec<yt::Response> {
     use serde_json::json;
     let mut first: serde_json::Value = serde_json::from_str(&fixture("library_songs")).unwrap();
     let shelf = first.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/itemSectionRenderer/contents/0/musicShelfRenderer").unwrap();
@@ -1096,7 +1095,7 @@ fn library_pages_span_youtube_continuations_and_retry_after_an_interruption() {
     shelf["contents"] = json!(entries(0, 201));
     let more = |at| json!([{"nextContinuationData":{"continuation":format!("page{at}")}}]);
     shelf["continuations"] = more(201);
-    let mut replies = vec![json_response(first), answer(503, "", &[])];
+    let mut replies = vec![json_response(first)];
     for start in (201..5085).step_by(100) {
         let end = (start + 100).min(5085);
         let mut page = json!({"contents":entries(start, end)});
@@ -1105,6 +1104,26 @@ fn library_pages_span_youtube_continuations_and_retry_after_an_interruption() {
         }
         replies.push(json_response(json!({"continuationContents":{"musicShelfContinuation":page}})));
     }
+    replies
+}
+
+#[test]
+fn library_downloads_and_uncached_offsets_can_pass_forty_pages() {
+    let replies = long_library();
+    let mut yt = signed_in(30, replies.clone());
+    let Page::Songs(all) = yt.read(Request::Songs((i32::MAX as u32, 0))).unwrap() else { panic!("no library") };
+    assert_eq!(all.len(), 5085);
+    yt.open.forget_pages();
+    *yt.host.answers.lock().unwrap() = replies.into_iter().rev().collect();
+    let Page::Songs(last) = yt.read(Request::Songs((200, 5000))).unwrap() else { panic!("no last page") };
+    assert_eq!(last.len(), 85);
+    assert_eq!(last[0].id, all[5000].id);
+}
+
+#[test]
+fn library_pages_span_youtube_continuations_and_retry_after_an_interruption() {
+    let mut replies = long_library();
+    replies.insert(1, answer(503, "", &[]));
     let requests = replies.len();
     let mut yt = signed_in(30, replies);
     let page = |yt: &mut YouTube<Fake>, at| {
