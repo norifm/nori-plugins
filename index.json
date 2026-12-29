@@ -53,6 +53,13 @@
       "id": "fm.nori.moving-covers",
       "versions": [
         {
+          "version": "0.8.1",
+          "api": 10,
+          "released": "2026-12-29",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/moving-covers-0.8.1/moving-covers-0.8.1.noriplugin",
+          "sha256": "b83b5c71fa06dfc499c8d4cb7000c03518955fec6c09c55ff49e80fb732adacc"
+        },
+        {
           "version": "0.8.0",
           "api": 10,
           "released": "2026-12-13",
@@ -125,7 +132,7 @@
       ],
       "name": "Moving covers",
       "about": "Albums that have a moving cover on Apple Music play it in the player.",
-      "source": "https://github.com/norifm/nori-plugins/tree/moving-covers-0.8.0/moving-covers",
+      "source": "https://github.com/norifm/nori-plugins/tree/moving-covers-0.8.1/moving-covers",
       "readme": "https://raw.githubusercontent.com/norifm/nori-plugins/main/moving-covers/README.md",
       "icon": "https://raw.githubusercontent.com/norifm/nori-plugins/main/moving-covers/icon.png",
       "points": [
