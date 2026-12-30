@@ -17,11 +17,8 @@ import pack
 root = pathlib.Path(__file__).resolve().parent.parent
 dist = root / "dist"
 
-# Plugins with code from projects that can't be relicensed to MIT: a legacy one from a copyleft project, and one
-# with parts under Apache-2.0, whose NOTICE goes into its package.
 OTHER_LICENSES = {
     "soundcore": "GPL-3.0-or-later",
-    "usb-dac": "MIT AND Apache-2.0",
 }
 
 
