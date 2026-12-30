@@ -8,7 +8,10 @@ body:
       label: Plugin
       options:
         - AutoMix tuning
+        - Discord Rich Presence
         - Moving covers
+        - Music Assistant
+        - Ratings
         - Sony
         - SoundCloud
         - Soundcore
