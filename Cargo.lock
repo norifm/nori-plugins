@@ -82,10 +82,12 @@ checksum = "417bef24afe1460300965a25ff4a24b8b45ad011948302ec221e8a0a81eb2c79"
 
 [[package]]
 name = "discord-presence"
-version = "2.0.1"
+version = "2.1.1"
 dependencies = [
  "nori-plugin-sdk",
+ "percent-encoding",
  "serde_json",
+ "url",
 ]
 
 [[package]]

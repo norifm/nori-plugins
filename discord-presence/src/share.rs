@@ -84,6 +84,23 @@ impl Kept {
     }
 }
 
+/// Subsonic servers can return public artwork independently of playable song shares.
+pub fn album_cover(profile: &str, song: &Song) -> Option<String> {
+    let album = song.album_id.as_deref().filter(|id| !id.is_empty())?;
+    if song.external || !current(profile) {
+        return None;
+    }
+    let body = subsonic::call("getAlbumInfo2", &[("id".into(), album.into())]).ok()?;
+    let answer: Value = serde_json::from_slice(&body).ok()?;
+    let response = &answer["subsonic-response"];
+    if response["status"] != "ok" {
+        return None;
+    }
+    let info = &response["albumInfo"];
+    ["largeImageUrl", "mediumImageUrl", "smallImageUrl"].iter()
+        .find_map(|key| crate::public_cover(info[*key].as_str()?))
+}
+
 /// pixels asked from the server; its share page offers 300.
 const COVER_SIZE: &str = "512";
 
@@ -106,17 +123,25 @@ fn cover(share_url: &str) -> Option<String> {
     let url = og_image(&page)?;
     // only the server's own share images: same host as the share, the path Navidrome uses.
     let host = |u: &str| u.strip_prefix("https://").and_then(|r| r.split('/').next()).map(str::to_ascii_lowercase);
-    if host(&url).is_none() || host(&url) != host(share_url) || !url.contains("/share/img/") || !crate::public_https(&url) {
-        log::write(log::Level::Warn, &format!("share page named an unexpected image: {url}"));
+    if host(&url) != host(share_url) {
         return None;
     }
-    let base = url.split('?').next().unwrap_or(&url);
+    image_url(&url)
+}
+
+/// Accept only Navidrome's public image path, never a signed-in Subsonic endpoint.
+fn image_url(url: &str) -> Option<String> {
+    let base = url.split('?').next()?;
+    let (authority, path) = base.strip_prefix("https://")?.split_once('/')?;
+    if authority.contains('@') || base.contains(['#', '\\']) || crate::public_https(base).is_none() {
+        return None;
+    }
+    let token = path.strip_prefix("share/img/").or_else(|| path.rsplit_once("/share/img/").map(|(_, t)| t))?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        return None;
+    }
     let url = format!("{base}?size={COVER_SIZE}");
-    // Discord takes image URLs up to 256 characters.
-    if url.len() > 256 {
-        return None;
-    }
-    Some(url)
+    (url.len() <= 256).then_some(url)
 }
 
 /// `og:image` of an HTML page.

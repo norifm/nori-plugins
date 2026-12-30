@@ -8,6 +8,8 @@ thread_local! {
     static CLOSE_ON_READY: Cell<bool> = const { Cell::new(false) };
     static SWITCH_ON_SHARE: Cell<bool> = const { Cell::new(false) };
     static ALLOWED: Cell<bool> = const { Cell::new(true) };
+    static SERVER_ART: Cell<bool> = const { Cell::new(false) };
+    static IMAGE: Cell<&'static str> = const { Cell::new("https://music.example.org/base/share/img/a.b-c_d?size=1200") };
     static SHARING: Cell<bool> = const { Cell::new(false) };
     static PLAYING: Cell<bool> = const { Cell::new(true) };
     static PROFILE: Cell<&'static str> = const { Cell::new("one") };
@@ -23,7 +25,11 @@ pub mod log {
 pub mod rows {
     use super::*;
     pub fn get(id: &str) -> Option<Value> {
-        (id == "auto_share").then(|| Value::Switch(SHARING.get()))
+        match id {
+            "auto_share" => Some(Value::Switch(SHARING.get())),
+            "server_art" => Some(Value::Switch(SERVER_ART.get())),
+            _ => None,
+        }
     }
     pub fn set_status(_: &str, _: &str, _: &[String]) {}
 }
@@ -37,7 +43,7 @@ pub mod session {
     pub fn now() -> NowPlaying {
         let song = Song {
             id: "42".into(), title: "Song".into(), artist: "Ada".into(), artist_id: None, artists: vec![],
-            album: String::new(), album_id: None, cover: None, duration: 120, track: 1, disc: 1, year: 2026,
+            album: String::new(), album_id: Some("al-42".into()), cover: Some("https://music.example.org/rest/getCoverArt?u=user&t=secret".into()), duration: 120, track: 1, disc: 1, year: 2026,
             genre: None, starred: false, external: false, explicit: Explicit::Unknown, replay_gain: None, bpm: 0, rating: 0,
         };
         NowPlaying {
@@ -50,6 +56,12 @@ pub mod session {
 pub mod subsonic {
     use super::*;
     pub fn call(method: &str, params: &[(String, String)]) -> Result<Vec<u8>, Error> {
+        if method == "getAlbumInfo2" {
+            assert!(SERVER_ART.get() || SHARING.get());
+            assert_eq!(params, &[("id".into(), "al-42".into())]);
+            if SWITCH_ON_SHARE.replace(false) { PROFILE.set("two"); }
+            return Ok(json!({"subsonic-response":{"status":"ok","albumInfo":{"largeImageUrl":IMAGE.get()}}}).to_string().into_bytes());
+        }
         assert_eq!(method, "createShare");
         assert_eq!(params[0].1, "42");
         SHARES.set(SHARES.get() + 1);
@@ -105,7 +117,7 @@ fn no_share_without_opt_in_and_discord_access() {
     let mut p = Presence::default();
     p.update();
     assert_eq!(SHARES.get(), 0);
-    SENT.with_borrow(|sent| assert_eq!(sent[0]["assets"], json!({"large_image":"nori"})));
+    SENT.with_borrow(|sent| assert_eq!(sent[0]["assets"], Json::Null));
     SHARING.set(true);
     ALLOWED.set(false);
     p.update(); // closed pipe
@@ -128,7 +140,7 @@ fn links_and_artwork_follow_the_profile_and_sharing_switch() {
     SENT.with_borrow(|sent| {
         assert_eq!(sent[2]["assets"]["large_url"], "https://two.example.org/share/song");
         assert_eq!(sent[2]["assets"]["large_image"], "https://two.example.org/share/img/cover?size=512");
-        assert_eq!(sent[3]["assets"], json!({"large_image":"nori"}));
+        assert_eq!(sent[3]["assets"], Json::Null);
     });
 }
 
@@ -162,4 +174,56 @@ fn a_share_returned_after_a_profile_switch_is_discarded() {
     p.update();
     assert_eq!(SHARES.get(), 2);
     SENT.with_borrow(|sent| assert_eq!(sent.last().unwrap()["assets"]["large_url"], "https://one.example.org/share/song"));
+}
+
+#[test]
+fn album_art_without_a_playable_share() {
+    SERVER_ART.set(true);
+    let mut p = Presence::default();
+    p.update();
+    SERVER_ART.set(false);
+    p.changed("server_art".into(), Value::Switch(false));
+    assert_eq!(SHARES.get(), 0);
+    SENT.with_borrow(|sent| {
+        assert_eq!(sent[0]["assets"], json!({"large_image":"https://music.example.org/base/share/img/a.b-c_d?size=1200"}));
+        assert!(sent[1]["assets"].is_null());
+    });
+}
+
+#[test]
+fn subsonic_album_art_preserves_public_cdn_urls() {
+    SERVER_ART.set(true);
+    IMAGE.set("https://cdn.example.org/art/42.jpg?width=600&format=jpg");
+    Presence::default().update();
+    assert_eq!(SHARES.get(), 0);
+    SENT.with_borrow(|sent| assert_eq!(sent[0]["assets"]["large_image"], IMAGE.get()));
+}
+
+#[test]
+fn album_art_must_be_public() {
+    SERVER_ART.set(true);
+    for url in [
+        "https://music.example.org/rest/getCoverArt?u=user&t=secret",
+        "https://music.example.org/rest/getCoverArt?path=/share/img/token",
+        "https://user:pass@music.example.org/share/img/token",
+        "https://192.168.1.1/share/img/token",
+        "http://music.example.org/share/img/token",
+        "https://music.example.org/REST/get%43overArt.view",
+        "https://music.example.org/art.jpg?%74=secret",
+        "https://cdn.example.org/art.jpg?apiKey=secret",
+        "https://music.local./art.jpg",
+        "https://127.1/art.jpg",
+    ] {
+        IMAGE.set(url);
+        Presence::default().update();
+    }
+    SENT.with_borrow(|sent| assert!(sent.iter().all(|a| a["assets"].is_null())));
+}
+
+#[test]
+fn album_art_is_discarded_when_the_profile_changes_during_lookup() {
+    SERVER_ART.set(true);
+    SWITCH_ON_SHARE.set(true);
+    Presence::default().update();
+    SENT.with_borrow(|sent| assert!(sent.is_empty()));
 }

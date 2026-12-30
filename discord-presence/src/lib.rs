@@ -74,7 +74,9 @@ impl Presence {
     }
 
     fn update(&mut self) {
-        let profile = switch_row("auto_share").then(session::current_profile).flatten();
+        let auto_share = switch_row("auto_share");
+        let server_art = switch_row("server_art");
+        let profile = (auto_share || server_art).then(session::current_profile).flatten();
         let now = session::now();
         let song = now.song.filter(|_| now.playing);
         if !self.may_send() {
@@ -99,11 +101,11 @@ impl Presence {
         let mut image = song.cover.as_deref().and_then(public_cover);
         let mut links = Links {
             share: None,
-            listen: profile.is_some() && switch_row("listen_button"),
+            listen: auto_share && profile.is_some() && switch_row("listen_button"),
             custom: custom_button(),
         };
         let mut sent = links.said();
-        if let Some(profile) = &profile {
+        if let Some(profile) = profile.as_ref().filter(|_| auto_share) {
             match self.share.link(&profile.id, &song) {
                 Ok(url) => {
                     links.share = Some(url);
@@ -113,13 +115,22 @@ impl Presence {
                 Err(why) => sent = format!("no share link: {why}"),
             }
         }
+        if image.is_none() && server_art {
+            if let Some(profile) = &profile {
+                image = share::album_cover(&profile.id, &song);
+            }
+        }
+        // Only custom applications may have an uploaded "nori" asset.
+        if image.is_none() && client_id != DEFAULT_APP_ID {
+            image = Some("nori".into());
+        }
         let activity = activity(&song, start_ms, &links, image);
 
         // Retry a broken pipe once, without making another share.
         for attempt in 0..2 {
             // The profile or sharing setting may have changed during network I/O.
             if let Some(profile) = &profile {
-                if !switch_row("auto_share") || !share::current(&profile.id) {
+                if (auto_share && !switch_row("auto_share")) || (server_art && !switch_row("server_art")) || !share::current(&profile.id) {
                     self.share = share::Kept::default();
                     return self.clear();
                 }
@@ -229,8 +240,9 @@ fn activity(song: &Song, start_ms: u64, links: &Links, image: Option<String>) ->
     a.insert("timestamps".into(), t.into());
 
     let mut assets = Map::new();
-    // "nori" is an art asset the user may upload to their Discord app; missing, Discord shows none.
-    assets.insert("large_image".into(), json!(image.unwrap_or_else(|| "nori".into())));
+    if let Some(image) = image {
+        assets.insert("large_image".into(), json!(image));
+    }
     if !song.album.is_empty() {
         assets.insert("large_text".into(), json!(field(&song.album)));
     }
@@ -238,7 +250,9 @@ fn activity(song: &Song, start_ms: u64, links: &Links, image: Option<String>) ->
     if let Some(url) = &links.share {
         assets.insert("large_url".into(), json!(url));
     }
-    a.insert("assets".into(), assets.into());
+    if !assets.is_empty() {
+        a.insert("assets".into(), assets.into());
+    }
     let buttons = links.buttons();
     if !buttons.is_empty() {
         a.insert("buttons".into(), buttons.into());
@@ -251,37 +265,46 @@ fn activity(song: &Song, start_ms: u64, links: &Links, image: Option<String>) ->
 /// your own server, so those never leave nori.
 fn public_cover(url: &str) -> Option<String> {
     let url = url.replace("{size}", "512");
-    if url.len() > 256 || !public_https(&url) {
+    if url.len() > 256 {
         return None;
     }
-    let rest = url.strip_prefix("https://")?;
-    if let Some((_, query)) = url.split_once('?') {
-        const SECRET: [&str; 8] = ["u", "t", "s", "p", "token", "apikey", "api_key", "jwt"];
-        let leaks = query.split('&').any(|kv| SECRET.contains(&kv.split('=').next().unwrap_or("").to_ascii_lowercase().as_str()));
-        if leaks || rest.contains("/rest/getCoverArt") {
-            return None;
-        }
+    let parsed = public_https(&url)?;
+    if parsed.fragment().is_some() {
+        return None;
+    }
+    let path = percent_encoding::percent_decode_str(parsed.path()).decode_utf8().ok()?;
+    if path.to_ascii_lowercase().contains("/rest/getcoverart") {
+        return None;
+    }
+    const SECRET: &[&str] = &[
+        "u", "t", "s", "p", "user", "username", "password", "token", "apikey", "api_key",
+        "api-key", "jwt", "auth", "authorization", "access_token", "session", "key", "sig",
+        "signature", "x-amz-signature", "x-goog-signature",
+    ];
+    if parsed.query_pairs().any(|(key, _)| SECRET.contains(&key.to_ascii_lowercase().as_str())) {
+        return None;
     }
     Some(url)
 }
 
 /// an https URL whose host is a public name: not localhost, a .local/.lan name, a bare IP or a
 /// single-label name. Discord's viewers could reach nothing else, and those would say where you live.
-pub(crate) fn public_https(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
-    !(host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".local")
-        || host.ends_with(".lan")
-        || host.ends_with(".internal")
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || !host.contains('.'))
+pub(crate) fn public_https(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    // domain() excludes IP literals, including abbreviated IPv4 addresses.
+    let host = parsed.domain()?.trim_end_matches('.');
+    if !host.contains('.') || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|suffix| host.ends_with(suffix)) {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// a share link fit for Discord: the server's own, when it is public https.
 pub(crate) fn public_link(url: &str) -> Option<String> {
-    public_https(url).then(|| url.to_string())
+    public_https(url).map(|_| url.to_string())
 }
 
 /// buttons under the status (Discord shows at most two, labels of 1 to 32 characters) and the
@@ -336,7 +359,7 @@ fn custom_button() -> Option<(String, String)> {
     }
     let label: String = text_row("button_label").chars().take(32).collect();
     let url = text_row("button_url");
-    (!label.is_empty() && public_https(&url) && url.len() <= 512).then_some((label, url))
+    (!label.is_empty() && public_https(&url).is_some() && url.len() <= 512).then_some((label, url))
 }
 
 /// Discord takes 2 to 128 characters in its text fields: a shorter value gets dots ("A" -> "A.").
@@ -381,7 +404,7 @@ impl Lifecycle for Presence {
     }
 
     fn changed(&mut self, row: String, value: Value) {
-        if row == "auto_share" && matches!(value, Value::Switch(false)) && !self.may_send() {
+        if matches!(row.as_str(), "auto_share" | "server_art") && matches!(value, Value::Switch(false)) && !self.may_send() {
             self.clear();
         }
         self.update();
@@ -426,6 +449,7 @@ const MANIFEST: Manifest = Manifest {
         Row::new("status", RowKind::Status),
         Row::choice("display", &["show_app", "show_artist", "show_song"], 1),
         Row::new("app_id", RowKind::Text).hint("app_id_hint"),
+        Row::switch("server_art", false).hint("server_art_hint"),
         Row::switch("auto_share", false).hint("auto_share_hint"),
         Row::switch("listen_button", false).hint("listen_button_hint"),
         Row::switch("custom_button", false),
