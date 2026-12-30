@@ -837,6 +837,13 @@
       "id": "net.arda0.discord-rich-presence",
       "versions": [
         {
+          "version": "2.1.0",
+          "api": 10,
+          "released": "2026-12-30",
+          "url": "https://github.com/norifm/nori-plugins/releases/download/discord-presence-2.1.0/discord-presence-2.1.0.noriplugin",
+          "sha256": "10f200d57dd7287f4fb4f9b7f3db5e1b2cf89d734f8242f1869dbefc4d327282"
+        },
+        {
           "version": "2.0.1",
           "api": 10,
           "released": "2026-12-15",
@@ -846,7 +853,7 @@
       ],
       "name": "Discord Rich Presence",
       "about": "Shows the song you're playing on your Discord profile.",
-      "source": "https://github.com/norifm/nori-plugins/tree/discord-presence-2.0.1/discord-presence",
+      "source": "https://github.com/norifm/nori-plugins/tree/discord-presence-2.1.0/discord-presence",
       "points": [
         "lifecycle",
         "hooks"
