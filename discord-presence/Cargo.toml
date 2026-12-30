@@ -1,6 +1,6 @@
 [package]
 name = "discord-presence"
-version = "2.0.1"
+version = "2.1.0"
 authors = ["arda-y"]
 edition.workspace = true
 license.workspace = true

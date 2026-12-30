@@ -74,7 +74,9 @@ impl Presence {
     }
 
     fn update(&mut self) {
-        let profile = switch_row("auto_share").then(session::current_profile).flatten();
+        let auto_share = switch_row("auto_share");
+        let server_art = switch_row("server_art");
+        let profile = (auto_share || server_art).then(session::current_profile).flatten();
         let now = session::now();
         let song = now.song.filter(|_| now.playing);
         if !self.may_send() {
@@ -99,11 +101,11 @@ impl Presence {
         let mut image = song.cover.as_deref().and_then(public_cover);
         let mut links = Links {
             share: None,
-            listen: profile.is_some() && switch_row("listen_button"),
+            listen: auto_share && profile.is_some() && switch_row("listen_button"),
             custom: custom_button(),
         };
         let mut sent = links.said();
-        if let Some(profile) = &profile {
+        if let Some(profile) = profile.as_ref().filter(|_| auto_share) {
             match self.share.link(&profile.id, &song) {
                 Ok(url) => {
                     links.share = Some(url);
@@ -113,13 +115,22 @@ impl Presence {
                 Err(why) => sent = format!("no share link: {why}"),
             }
         }
+        if image.is_none() && (server_art || links.share.is_some()) {
+            if let Some(profile) = &profile {
+                image = share::album_cover(&profile.id, &song);
+            }
+        }
+        // Only custom applications may have an uploaded "nori" asset.
+        if image.is_none() && client_id != DEFAULT_APP_ID {
+            image = Some("nori".into());
+        }
         let activity = activity(&song, start_ms, &links, image);
 
         // Retry a broken pipe once, without making another share.
         for attempt in 0..2 {
             // The profile or sharing setting may have changed during network I/O.
             if let Some(profile) = &profile {
-                if !switch_row("auto_share") || !share::current(&profile.id) {
+                if (auto_share && !switch_row("auto_share")) || (server_art && !switch_row("server_art")) || !share::current(&profile.id) {
                     self.share = share::Kept::default();
                     return self.clear();
                 }
@@ -229,8 +240,9 @@ fn activity(song: &Song, start_ms: u64, links: &Links, image: Option<String>) ->
     a.insert("timestamps".into(), t.into());
 
     let mut assets = Map::new();
-    // "nori" is an art asset the user may upload to their Discord app; missing, Discord shows none.
-    assets.insert("large_image".into(), json!(image.unwrap_or_else(|| "nori".into())));
+    if let Some(image) = image {
+        assets.insert("large_image".into(), json!(image));
+    }
     if !song.album.is_empty() {
         assets.insert("large_text".into(), json!(field(&song.album)));
     }
@@ -238,7 +250,9 @@ fn activity(song: &Song, start_ms: u64, links: &Links, image: Option<String>) ->
     if let Some(url) = &links.share {
         assets.insert("large_url".into(), json!(url));
     }
-    a.insert("assets".into(), assets.into());
+    if !assets.is_empty() {
+        a.insert("assets".into(), assets.into());
+    }
     let buttons = links.buttons();
     if !buttons.is_empty() {
         a.insert("buttons".into(), buttons.into());
@@ -381,7 +395,7 @@ impl Lifecycle for Presence {
     }
 
     fn changed(&mut self, row: String, value: Value) {
-        if row == "auto_share" && matches!(value, Value::Switch(false)) && !self.may_send() {
+        if matches!(row.as_str(), "auto_share" | "server_art") && matches!(value, Value::Switch(false)) && !self.may_send() {
             self.clear();
         }
         self.update();
@@ -426,6 +440,7 @@ const MANIFEST: Manifest = Manifest {
         Row::new("status", RowKind::Status),
         Row::choice("display", &["show_app", "show_artist", "show_song"], 1),
         Row::new("app_id", RowKind::Text).hint("app_id_hint"),
+        Row::switch("server_art", false).hint("server_art_hint"),
         Row::switch("auto_share", false).hint("auto_share_hint"),
         Row::switch("listen_button", false).hint("listen_button_hint"),
         Row::switch("custom_button", false),
