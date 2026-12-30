@@ -19,12 +19,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: index.json is not edited by hand
+      - name: Only removed plugins may leave the release index
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- index.json | grep -q .; then
-            echo "error: do not edit index.json in a pull request; maintainers update it on release"
-            exit 1
-          fi
+          git show "$(git merge-base "$BASE" HEAD):index.json" > "$RUNNER_TEMP/base-index.json"
+          python3 - "$RUNNER_TEMP/base-index.json" <<'PY'
+          import json, pathlib, sys
+          expected = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          current = pathlib.Path("index.json").read_text()
+          expected["plugins"] = [
+              p for p in expected["plugins"]
+              if (pathlib.Path(p["source"].rsplit("/", 1)[-1]) / "Cargo.toml").is_file()
+          ]
+          if current != json.dumps(expected, indent=2) + "\n":
+              sys.exit("Only releases update index.json unless a plugin crate is removed")
+          PY
       - run: rustup show
       - run: cargo test --workspace --locked
       - run: python3 tools/pack.py
