@@ -602,18 +602,21 @@ fn own_audio() -> yt::Response {
     response(r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"expiresInSeconds":"2000","adaptiveFormats":[{"itag":251,"url":"https://r.googlevideo.com/own","mimeType":"audio/webm; codecs=\"opus\"","contentLength":"1000"}]}}"#)
 }
 
+/// The television player's script out of reach: YouTube Music's own audio plays.
+fn no_television() -> yt::Response {
+    answer(500, "", &[])
+}
+
 /// YouTube takes the signed-out player for a bot: the account's own audio plays, on Premium Lite too, and
 /// the next song goes to the account at once.
 #[test]
 fn a_bot_check_plays_through_the_account() {
     let bot = || response(r#"{"responseContext":{"visitorData":"V"},"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#);
-    let mut yt = signed_in(0, vec![premium_lite(), bot(), bot(), own_audio(), own_audio()]);
+    let mut yt = signed_in(0, vec![premium_lite(), bot(), bot(), no_television(), own_audio(), no_television(), own_audio()]);
     for id in ["yt-a", "yt-b"] {
         assert_eq!(yt.source(id.into(), None, StreamUse::Playback).unwrap().url, "https://r.googlevideo.com/own");
     }
-    assert_eq!(asked(&yt), 5);
-    assert!(header(&yt, 1, "Cookie").is_none() && header(&yt, 2, "Cookie").is_none());
-    assert!(header(&yt, 3, "Cookie").is_some() && header(&yt, 4, "Cookie").is_some());
+    assert_eq!((1..asked(&yt)).map(|i| header(&yt, i, "Cookie").is_some()).collect::<Vec<_>>(), [false, false, false, true, false, true]);
 
     let mut out = signed_in(0, vec![bot(), bot(), answer(403, "", &[])]);
     out.sign_out();
@@ -627,11 +630,11 @@ fn a_bot_check_plays_through_the_account() {
 #[test]
 fn a_video_refused_to_visitors_plays_through_the_account() {
     let refused = || response(r#"{"responseContext":{"visitorData":"V"},"playabilityStatus":{"status":"UNPLAYABLE","reason":"This video is not available"}}"#);
-    let mut yt = signed_in(0, vec![premium_lite(), refused(), own_audio(), refused(), own_audio()]);
+    let mut yt = signed_in(0, vec![premium_lite(), refused(), no_television(), own_audio(), refused(), no_television(), own_audio()]);
     for id in ["yt-a", "yt-b"] {
         assert_eq!(yt.source(id.into(), None, StreamUse::Playback).unwrap().url, "https://r.googlevideo.com/own");
     }
-    assert_eq!((1..5).map(|i| header(&yt, i, "Cookie").is_some()).collect::<Vec<_>>(), [false, true, false, true]);
+    assert_eq!((1..7).map(|i| header(&yt, i, "Cookie").is_some()).collect::<Vec<_>>(), [false, false, true, false, false, true]);
 
     let mut out = signed_in(0, vec![refused()]);
     out.sign_out();
