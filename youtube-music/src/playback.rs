@@ -165,8 +165,9 @@ impl<H: Host + Sync> YouTube<H> {
         } else {
             block(self.open.api.player(&Wire(&self.host), video))
         };
-        // An account would play it: nori offers to sign in. YouTube's other refusals are the song's alone.
-        let wanted = result.as_ref().is_err_and(|e| matches!(e, yt::Error::SignedOut) || !signed_in && e.bot_check());
+        // Signed out, nori offers to sign in; signed in, it says that YouTube blocks playback. YouTube's other
+        // refusals are the song's alone.
+        let wanted = result.as_ref().is_err_and(|e| matches!(e, yt::Error::SignedOut) || e.bot_check());
         self.after(result).map_err(|e| {
             let kind = match e.kind {
                 _ if wanted => ErrorKind::Unauthorized,

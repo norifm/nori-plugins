@@ -618,6 +618,9 @@ fn a_bot_check_plays_through_the_account() {
     }
     assert_eq!((1..asked(&yt)).map(|i| header(&yt, i, "Cookie").is_some()).collect::<Vec<_>>(), [false, false, false, true, false, true]);
 
+    let mut blocked = signed_in(0, vec![premium_lite(), bot(), bot(), no_television(), bot(), no_television()]);
+    assert_eq!(blocked.source("yt-a".into(), None, StreamUse::Playback).unwrap_err().kind, ErrorKind::Unauthorized, "signed in and blocked");
+
     let mut out = signed_in(0, vec![bot(), bot(), answer(403, "", &[])]);
     out.sign_out();
     let refused = out.source("yt-a".into(), None, StreamUse::Playback).unwrap_err();
