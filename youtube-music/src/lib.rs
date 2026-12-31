@@ -733,7 +733,7 @@ impl<H: Host + Sync> Provider for YouTube<H> {
 
     fn refused(&mut self, id: String) {
         if let Some(video) = raw_id(&id) {
-            if self.open.streams.refused(video) {
+            if self.open.streams.refused(video, Instant::now()) {
                 // A stream cut short for this visitor (playback.rs `capped`) under a mark not known yet: the
                 // retry is a new visitor's.
                 self.forget_visitor();

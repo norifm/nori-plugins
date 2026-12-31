@@ -67,9 +67,9 @@ impl Streams {
     }
 
     /// False when only the start of the song ended: the rest plays from its own URL.
-    pub(crate) fn refused(&mut self, video: &str) -> bool {
+    pub(crate) fn refused(&mut self, video: &str, now: Instant) -> bool {
         let Some(entry) = self.kept.get_mut(video) else { return true };
-        if entry.stream.start.take().is_some() {
+        if now < entry.opens && entry.stream.start.take().is_some() {
             return false;
         }
         entry.refused = true;
@@ -79,7 +79,7 @@ impl Streams {
     fn resolve<H: Host + Sync>(&mut self, host: &H, api: &yt::InnerTube, video: &str, now: Instant) -> yt::Result<yt::Stream, Error> {
         let wire = Wire(host);
         let premium = self.premium.get_or_insert_with(|| restore(host));
-        let cached = premium.cached_player().is_some();
+        let cached = premium.cached_player().map(|(timestamp, _)| timestamp);
         let result = if let Some(entry) = self.kept.remove(video).filter(|e| e.refused && now < e.until) {
             let failed = entry.stream;
             block(async {
@@ -98,12 +98,12 @@ impl Streams {
             block(premium.player(api, &wire, video))
         };
         match (cached, premium.cached_player()) {
-            (false, Some(player)) => {
+            (before, Some(player)) if before != Some(player.0) => {
                 if let Ok(bytes) = serde_json::to_vec(&player) {
                     host.cache_player(Some(&bytes));
                 }
             }
-            (true, None) => host.cache_player(None),
+            (Some(_), None) => host.cache_player(None),
             _ => {}
         }
         result
@@ -198,6 +198,8 @@ impl<H: Host + Sync> YouTube<H> {
         }
         self.host.log(&format!("YouTube stream of {video}: itag {}, {}", stream.format.itag, stream.format.mime));
         let whole = source(&stream.format, use_);
+        // YouTube counts the time until the stream opens from its answer.
+        let now = Instant::now();
         self.open.streams.keep(video, stream, now);
         // One that expires too soon to be kept plays as it is.
         self.open.streams.get(video, now).map_or(Ok(whole), |open| opened(open, use_))
@@ -213,7 +215,7 @@ fn a_stream_is_kept_until_shortly_before_it_expires() {
     assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN - Duration::from_secs(1)), Some(Open::Whole(&s.format)));
     assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN), None);
     assert_eq!(streams.get("w", t0), None);
-    streams.refused("v");
+    streams.refused("v", t0);
     assert_eq!(streams.get("v", t0), None);
     // Expired ones go when another is kept.
     streams.keep("v", s.clone(), t0);
@@ -249,16 +251,20 @@ fn a_song_starts_before_its_own_url_opens() {
     let mut streams = Streams::default();
     let t0 = Instant::now();
     let at = |streams: &Streams, s: u64, use_| opened(streams.get("v", t0 + Duration::from_secs(s)).unwrap(), use_);
+    let again = s.clone();
     streams.keep("v", s, t0);
     let first = at(&streams, 1, StreamUse::Playback).unwrap();
     assert_eq!((first.url.as_str(), first.length, first.part), ("https://web/a", Some(4_000_000), Some(500_000)));
     assert_eq!(at(&streams, 1, StreamUse::Download(0)).unwrap_err().kind, ErrorKind::Network, "a download waits for the whole");
     // Past the start: the song goes on from its own URL, asked again while that is closed.
-    assert!(!streams.refused("v"));
+    assert!(!streams.refused("v", t0 + Duration::from_secs(2)));
     assert_eq!(at(&streams, 2, StreamUse::Playback).unwrap_err().kind, ErrorKind::Network);
     assert_eq!(at(&streams, 7, StreamUse::Playback).unwrap().url, "https://tv/a?x=1");
     assert_eq!(at(&streams, 7, StreamUse::Download(10)).unwrap().url, "https://tv/a?x=1&range=10-3999999");
-    // Refused itself, it is resolved anew.
-    assert!(streams.refused("v"));
+    // Refused itself, it is resolved anew, also when the start was never refused.
+    let mut unused = Streams::default();
+    unused.keep("v", again, t0);
+    assert!(unused.refused("v", t0 + Duration::from_secs(8)));
+    assert!(streams.refused("v", t0 + Duration::from_secs(8)));
     assert!(streams.get("v", t0 + Duration::from_secs(8)).is_none());
 }
