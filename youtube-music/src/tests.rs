@@ -1467,3 +1467,20 @@ fn the_library_retries_failed_playlists_and_forgets_lists_after_edits_and_channe
         assert_eq!(asked(&yt), 9);
     }
 }
+
+#[test]
+fn a_working_player_pair_survives_reopening_only_its_own_profile() {
+    let bot = response(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#);
+    let mut yt = signed_in(0, vec![premium_lite(), bot, own_audio(), own_audio(), own_audio(), own_audio()]);
+    yt.open.api.set_visitor(Some("known".into()));
+    yt.host.cache_player(Some(br#"[24680001,"unused by plain URLs"]"#));
+    yt.source("yt-one".into(), None, StreamUse::Playback).unwrap();
+    let remembered = yt.host.get("yt/paired-until").unwrap();
+    yt.open(profile("yt"));
+    yt.source("yt-two".into(), None, StreamUse::Playback).unwrap();
+    assert_eq!(asked(&yt), 6);
+    assert_eq!(yt.host.get("yt/paired-until"), Some(remembered));
+    assert_eq!((4..6).map(|i| header(&yt, i, "X-YouTube-Client-Name").unwrap()).collect::<Vec<_>>(), ["67", "7"]);
+    yt.sign_out();
+    assert!(yt.host.get("yt/paired-until").is_none());
+}

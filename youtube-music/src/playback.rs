@@ -1,4 +1,4 @@
-//! One resolver per open profile. Only the public player's prepared functions survive a restart.
+//! One resolver per open profile. Stream URLs never survive a restart.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -27,25 +27,10 @@ struct Entry {
     refused: bool,
 }
 
-/// What a kept stream plays from now.
-#[derive(Debug, PartialEq)]
-enum Open<'a> {
-    Whole(&'a yt::Format),
-    /// Its first bytes, while the rest is not open yet.
-    Start(&'a yt::Format, &'a yt::Start),
-    /// Nothing before this much longer.
-    Later(Duration),
-}
-
 impl Streams {
-    fn get(&self, video: &str, now: Instant) -> Option<Open<'_>> {
+    fn get(&self, video: &str, now: Instant) -> Option<(&yt::Stream, Duration)> {
         let entry = self.kept.get(video).filter(|e| !e.refused && now < e.until)?;
-        let format = &entry.stream.format;
-        Some(match (entry.opens.checked_duration_since(now).filter(|wait| !wait.is_zero()), &entry.stream.start) {
-            (None, _) => Open::Whole(format),
-            (Some(_), Some(start)) => Open::Start(format, start),
-            (Some(wait), None) => Open::Later(wait),
-        })
+        Some((&entry.stream, entry.opens.saturating_duration_since(now)))
     }
 
     fn keep(&mut self, video: &str, mut stream: yt::Stream, now: Instant) {
@@ -76,9 +61,10 @@ impl Streams {
         true
     }
 
-    fn resolve<H: Host + Sync>(&mut self, host: &H, api: &yt::InnerTube, video: &str, now: Instant) -> yt::Result<yt::Stream, Error> {
+    fn resolve<H: Host + Sync>(&mut self, host: &H, api: &yt::InnerTube, profile: &str, video: &str, now: Instant) -> yt::Result<yt::Stream, Error> {
         let wire = Wire(host);
-        let premium = self.premium.get_or_insert_with(|| restore(host));
+        let premium = self.premium.get_or_insert_with(|| restore(host, profile));
+        let paired = !premium.paired_for().is_zero();
         let cached = premium.cached_player().map(|(timestamp, _)| timestamp);
         let result = if let Some(entry) = self.kept.remove(video).filter(|e| e.refused && now < e.until) {
             let failed = entry.stream;
@@ -106,15 +92,27 @@ impl Streams {
             (Some(_), None) => host.cache_player(None),
             _ => {}
         }
+        let remaining = premium.paired_for();
+        if paired && remaining.is_zero() {
+            host.remove(&pair_key(profile));
+        } else if !paired && !remaining.is_zero() {
+            host.set(&pair_key(profile), &(crate::account::unix_now() + remaining.as_secs()).to_le_bytes());
+        }
         result
     }
 }
 
-fn restore(host: &impl Host) -> yt::Premium {
+pub(crate) fn pair_key(profile: &str) -> String {
+    format!("{profile}/paired-until")
+}
+
+fn restore(host: &impl Host, profile: &str) -> yt::Premium {
     let Some(bytes) = host.cached_player() else { return yt::Premium::default() };
-    let premium = serde_json::from_slice(&bytes).map(|(ts, program)| yt::Premium::from_cache(ts, program)).unwrap_or_default();
+    let mut premium = serde_json::from_slice(&bytes).map(|(ts, program)| yt::Premium::from_cache(ts, program)).unwrap_or_default();
     if premium.cached_player().is_none() {
         host.cache_player(None);
+    } else if let Some(bytes) = host.get(&pair_key(profile)).and_then(|b| b.try_into().ok()) {
+        premium.resume_pair(Duration::from_secs(u64::from_le_bytes(bytes).saturating_sub(crate::account::unix_now())));
     }
     premium
 }
@@ -134,26 +132,32 @@ fn source(format: &yt::Format, use_: StreamUse) -> StreamSource {
     StreamSource { url, length, part: Some(yt::PART) }
 }
 
-/// Whether YouTube marked stream `url` as one it serves only the start of: the experiment `52227522` among
-/// its `fexp` flags.
-fn capped(url: &str) -> bool {
-    url.split(['?', '&']).filter_map(|p| p.strip_prefix("fexp=")).any(|flags| flags.split("%2C").flat_map(|f| f.split(',')).any(|f| f == "52227522"))
+/// A prefix serves only bytes before its end, even on a seek into it.
+fn opened(stream: &yt::Stream, wait: Duration, use_: StreamUse, from: u64) -> (StreamSource, Duration) {
+    if !wait.is_zero() && matches!(use_, StreamUse::Playback) {
+        if let Some(start) = stream.start.as_ref().filter(|start| from < start.length) {
+            let prefix = StreamSource { url: start.url.clone(), length: stream.format.length, part: Some(start.length - from) };
+            return (prefix, Duration::ZERO);
+        }
+    }
+    (source(&stream.format, use_), wait)
 }
 
-/// Playback begins with what is open; a download needs the whole song in one request. A song that is not open
-/// yet fails as the network does, which nori tries again within seconds.
-fn opened(open: Open<'_>, use_: StreamUse) -> Result<StreamSource, Error> {
-    match (open, use_) {
-        (Open::Whole(format), use_) => Ok(source(format, use_)),
-        (Open::Start(format, start), StreamUse::Playback) => Ok(StreamSource { url: start.url.clone(), length: format.length, part: Some(start.length) }),
-        (Open::Start(..), StreamUse::Download(_)) => Err(later(None)),
-        (Open::Later(wait), _) => Err(later(Some(wait))),
+/// Older hosts cannot defer a request.
+fn immediate((source, wait): (StreamSource, Duration)) -> Result<StreamSource, Error> {
+    if wait.is_zero() {
+        Ok(source)
+    } else {
+        Err(Error { kind: ErrorKind::Network, detail: format!("YouTube opens this stream in {} s", wait.as_secs() + 1) })
     }
 }
 
-fn later(wait: Option<Duration>) -> Error {
-    let when = wait.map_or_else(|| "in a few seconds".to_string(), |wait| format!("in {} s", wait.as_secs() + 1));
-    Error { kind: ErrorKind::Network, detail: format!("YouTube opens this stream {when}") }
+impl<H: Host + Sync> nori_plugin_sdk::PlaybackRange for YouTube<H> {
+    fn source_at(&mut self, id: String, _max_kbps: Option<u32>, from: u64, download: bool) -> Result<(StreamSource, u32), Error> {
+        let use_ = if download { StreamUse::Download(from) } else { StreamUse::Playback };
+        let (source, wait) = self.stream_at(crate::raw(&id)?, use_, from)?;
+        Ok((source, wait.as_nanos().div_ceil(1_000_000) as u32))
+    }
 }
 
 impl<H: Host + Sync> YouTube<H> {
@@ -161,7 +165,7 @@ impl<H: Host + Sync> YouTube<H> {
     fn resolve(&mut self, video: &str, now: Instant) -> Result<yt::Stream, Error> {
         let signed_in = self.signed_in();
         let result = if signed_in {
-            self.open.streams.resolve(&self.host, &self.open.api, video, now)
+            self.open.streams.resolve(&self.host, &self.open.api, &self.open.profile, video, now)
         } else {
             block(self.open.api.player(&Wire(&self.host), video))
         };
@@ -179,16 +183,20 @@ impl<H: Host + Sync> YouTube<H> {
     }
 
     pub(crate) fn stream(&mut self, video: &str, use_: StreamUse) -> Result<StreamSource, Error> {
+        immediate(self.stream_at(video, use_, 0)?)
+    }
+
+    fn stream_at(&mut self, video: &str, use_: StreamUse, from: u64) -> Result<(StreamSource, Duration), Error> {
         let now = Instant::now();
-        if let Some(open) = self.open.streams.get(video, now) {
-            return opened(open, use_);
+        if let Some((stream, wait)) = self.open.streams.get(video, now) {
+            return Ok(opened(stream, wait, use_, from));
         }
         // An expired session can still play through the signed-out player.
         if self.signed_in() {
             self.fresh_session(crate::account::unix_now());
         }
         let mut stream = self.resolve(video, now)?;
-        if stream.opens_in.is_zero() && capped(&stream.format.url) {
+        if stream.opens_in.is_zero() && stream.format.capped() {
             // YouTube serves some visitors' streams only up to about their first megabyte (a minute or so),
             // then answers 403 (the URL's `fexp` holds 52227522; seen since late November 2026). A new visitor
             // is served whole streams.
@@ -197,12 +205,11 @@ impl<H: Host + Sync> YouTube<H> {
             stream = self.resolve(video, now)?;
         }
         self.host.log(&format!("YouTube stream of {video}: itag {}, {}", stream.format.itag, stream.format.mime));
-        let whole = source(&stream.format, use_);
+        let answer = opened(&stream, stream.opens_in, use_, from);
         // YouTube counts the time until the stream opens from its answer.
         let now = Instant::now();
         self.open.streams.keep(video, stream, now);
-        // One that expires too soon to be kept plays as it is.
-        self.open.streams.get(video, now).map_or(Ok(whole), |open| opened(open, use_))
+        Ok(answer)
     }
 }
 
@@ -212,7 +219,7 @@ fn a_stream_is_kept_until_shortly_before_it_expires() {
     let mut streams = Streams::default();
     let t0 = Instant::now();
     streams.keep("v", s.clone(), t0);
-    assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN - Duration::from_secs(1)), Some(Open::Whole(&s.format)));
+    assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN - Duration::from_secs(1)), Some((&s, Duration::ZERO)));
     assert_eq!(streams.get("v", t0 + Duration::from_secs(21_540) - MARGIN), None);
     assert_eq!(streams.get("w", t0), None);
     streams.refused("v", t0);
@@ -250,12 +257,24 @@ fn a_song_starts_before_its_own_url_opens() {
     let s = yt::Stream { formats: vec![], expires_in: Duration::from_secs(21_540), opens_in: Duration::from_secs(7), start: Some(start), format };
     let mut streams = Streams::default();
     let t0 = Instant::now();
-    let at = |streams: &Streams, s: u64, use_| opened(streams.get("v", t0 + Duration::from_secs(s)).unwrap(), use_);
+    let at = |streams: &Streams, s: u64, use_| {
+        let (stream, wait) = streams.get("v", t0 + Duration::from_secs(s)).unwrap();
+        immediate(opened(stream, wait, use_, 0))
+    };
     let again = s.clone();
     streams.keep("v", s, t0);
     let first = at(&streams, 1, StreamUse::Playback).unwrap();
     assert_eq!((first.url.as_str(), first.length, first.part), ("https://web/a", Some(4_000_000), Some(500_000)));
     assert_eq!(at(&streams, 1, StreamUse::Download(0)).unwrap_err().kind, ErrorKind::Network, "a download waits for the whole");
+    let (stream, wait) = streams.get("v", t0 + Duration::from_secs(2)).unwrap();
+    let (inside, delay) = opened(stream, wait, StreamUse::Playback, 499_999);
+    assert_eq!((inside.url.as_str(), inside.part, delay), ("https://web/a", Some(1), Duration::ZERO));
+    for from in [500_000, 2_500_000] {
+        let (rest, delay) = opened(stream, wait, StreamUse::Playback, from);
+        assert_eq!((rest.url.as_str(), rest.part, delay), ("https://tv/a?x=1", Some(yt::PART), Duration::from_secs(5)));
+    }
+    let (download, delay) = opened(stream, wait, StreamUse::Download(10), 10);
+    assert_eq!((download.url.as_str(), delay), ("https://tv/a?x=1&range=10-3999999", Duration::from_secs(5)));
     // Past the start: the song goes on from its own URL, asked again while that is closed.
     assert!(!streams.refused("v", t0 + Duration::from_secs(2)));
     assert_eq!(at(&streams, 2, StreamUse::Playback).unwrap_err().kind, ErrorKind::Network);

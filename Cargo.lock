@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music#062875bb92b156a57fdd0befd5dbeb35f5ebeab1"
+source = "git+https://github.com/filipton/innertube-music#9b4bc83927ff6e90f2b4ee7da27c5510c014e798"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -428,7 +428,7 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 [[package]]
 name = "nori-plugin-sdk"
 version = "1.4.0-beta.4"
-source = "git+https://github.com/norifm/nori#8e542aa5373f380142156639438f54b16d3927d4"
+source = "git+https://github.com/norifm/nori#722338d193e8c09dc199c49bb553a70ffa986661"
 dependencies = [
  "wit-bindgen",
  "wit-parser",

@@ -855,7 +855,7 @@ const MANIFEST: Manifest = Manifest {
     ..Manifest::new("fm.nori.youtube-music")
 };
 
-nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider, account, listening, playlist_rows);
+nori_plugin_sdk::plugin!(YouTube, MANIFEST, provider, account, listening, playlist_rows, playback_range);
 
 #[cfg(test)]
 mod tests;

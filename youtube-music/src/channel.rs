@@ -67,6 +67,7 @@ impl<H: Host + Sync> YouTube<H> {
     /// Serves the profile as its account's own channel again.
     pub(crate) fn forget_channel(&mut self) {
         self.host.remove(&key(&self.open.profile));
+        self.host.remove(&crate::playback::pair_key(&self.open.profile));
         self.open.channels.clear();
         self.open.forget_identity();
         self.open.api.set_channel(None);
