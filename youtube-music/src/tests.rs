@@ -652,13 +652,16 @@ fn premium_expired_session_still_plays_standard() {
     assert!(stored(&yt).unwrap().ended);
 }
 
-#[test]
-fn premium_keeps_only_the_player_across_reopens_and_evicts_it_after_refusal() {
-    let music = || response(serde_json::json!({
+/// A Premium song whose URL needs [script].
+fn scripted() -> yt::Response {
+    response(serde_json::json!({
         "playabilityStatus":{"status":"OK"}, "assets":{"js":"/s/player/mock/base.js"},
         "streamingData":{"adaptiveFormats":[{"itag":774,"mimeType":"audio/webm","url":"https://r.googlevideo.com/song?n=track"}]}
-    }).to_string());
-    let player = response(r#"(function(exports) {
+    }).to_string())
+}
+
+fn script() -> yt::Response {
+    response(r#"(function(exports) {
         const config = {signatureTimestamp:24680}, unused = "page-only";
         function Media(url) { this.n = "token-" + url.split("?n=")[1] }
         Media.prototype.set = function(key, value) { this[key] = value };
@@ -669,7 +672,12 @@ fn premium_keeps_only_the_player_across_reopens_and_evicts_it_after_refusal() {
             item.set(key, "signed-" + value);
             return item;
         }
-    })(api)"#);
+    })(api)"#)
+}
+
+#[test]
+fn premium_keeps_only_the_player_across_reopens_and_evicts_it_after_refusal() {
+    let (music, player) = (scripted, script());
     let list = || answer(200, "accounts_list", &[]);
     let mut yt = signed_in(0, vec![list(), music(), player, music(), music(), list(), music(), answer(200, "player", &[])]);
     let play = |yt: &mut YouTube<Fake>, id: &str| yt.source(id.into(), None, StreamUse::Playback).unwrap().url;
@@ -684,6 +692,17 @@ fn premium_keeps_only_the_player_across_reopens_and_evicts_it_after_refusal() {
     yt.refused("yt-a".into());
     assert!(play(&mut yt, "yt-a").contains("itag=251"));
     assert!(yt.host.cached_player().is_none());
+}
+
+/// A script saved long ago is replaced on disk too, or every start of nori would download the new one.
+#[test]
+fn a_replaced_player_script_is_saved() {
+    let blocked = response(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#);
+    let no_television = yt::Response { status: 500, ..Default::default() };
+    let mut yt = signed_in(0, vec![answer(200, "accounts_list", &[]), scripted(), blocked, no_television, scripted(), script(), scripted()]);
+    yt.host.cache_player(Some(br#"[1,"broken"]"#));
+    assert!(yt.source("yt-a".into(), None, StreamUse::Playback).unwrap().url.ends_with("n=token-track"));
+    assert!(yt.host.cached_player().unwrap().starts_with(b"[24680,"));
 }
 
 #[test]
